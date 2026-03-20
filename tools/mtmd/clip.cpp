@@ -862,6 +862,10 @@ static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32
             {
                 builder = std::make_unique<clip_graph_llava>(ctx, img);
             } break;
+        case PROJECTOR_TYPE_DEEPSEEKOCR2:
+             {
+                builder = std::make_unique<clip_graph_deepseekocr2>(ctx, img);
+            } break;
         case PROJECTOR_TYPE_DEEPSEEKOCR:
             {
                 builder = std::make_unique<clip_graph_deepseekocr>(ctx, img);
@@ -1281,6 +1285,7 @@ struct clip_model_loader {
                         hparams.set_warmup_n_tokens(28*28); // avoid OOM on warmup
                     } break;
                 case PROJECTOR_TYPE_DEEPSEEKOCR:
+                case PROJECTOR_TYPE_DEEPSEEKOCR2:
                     {
                         hparams.patch_size = 16;
                         hparams.image_size = 1024;
@@ -1872,6 +1877,7 @@ struct clip_model_loader {
                     model.mm_2_b = get_tensor(string_format(TN_LLAVA_PROJ, 2, "bias"));
                 } break;
             case PROJECTOR_TYPE_DEEPSEEKOCR:
+            case PROJECTOR_TYPE_DEEPSEEKOCR2:
                 {
                     model.pos_embed          = get_tensor(TN_SAM_POS_EMBD);
                     model.patch_embed_proj_w = get_tensor(string_format(TN_SAM_PATCH_EMBD, "weight"));
@@ -1894,18 +1900,20 @@ struct clip_model_loader {
                         layer.ff_down_w = get_tensor(string_format(TN_SAM_FFN_DOWN, il, "weight"));
                         layer.ff_down_b = get_tensor(string_format(TN_SAM_FFN_DOWN, il, "bias"));
                     }
-                    model.neck_0_w       = get_tensor(string_format(TN_SAM_NECK, 0, "weight"));
-                    model.neck_1_b       = get_tensor(string_format(TN_SAM_NECK, 1, "bias"));
-                    model.neck_1_w       = get_tensor(string_format(TN_SAM_NECK, 1, "weight"));
-                    model.neck_2_w       = get_tensor(string_format(TN_SAM_NECK, 2, "weight"));
-                    model.neck_3_b       = get_tensor(string_format(TN_SAM_NECK, 3, "bias"));
-                    model.neck_3_w       = get_tensor(string_format(TN_SAM_NECK, 3, "weight"));
-                    model.net_2          = get_tensor(string_format(TN_SAM_NET, 2, "weight"));
-                    model.net_3          = get_tensor(string_format(TN_SAM_NET, 3, "weight"));
-                    model.image_newline  = get_tensor(TN_IMAGE_NEWLINE);
-                    model.view_seperator = get_tensor(TN_IMAGE_SEPERATOR);
-                    model.fc_w           = get_tensor(string_format(TN_MM_PROJECTOR, "weight"));
-                    model.fc_b           = get_tensor(string_format(TN_MM_PROJECTOR, "bias"));
+                    model.neck_0_w            = get_tensor(string_format(TN_SAM_NECK, 0, "weight"));
+                    model.neck_1_b            = get_tensor(string_format(TN_SAM_NECK, 1, "bias"));
+                    model.neck_1_w            = get_tensor(string_format(TN_SAM_NECK, 1, "weight"));
+                    model.neck_2_w            = get_tensor(string_format(TN_SAM_NECK, 2, "weight"));
+                    model.neck_3_b            = get_tensor(string_format(TN_SAM_NECK, 3, "bias"));
+                    model.neck_3_w            = get_tensor(string_format(TN_SAM_NECK, 3, "weight"));
+                    model.net_2               = get_tensor(string_format(TN_SAM_NET, 2, "weight"));
+                    model.net_3               = get_tensor(string_format(TN_SAM_NET, 3, "weight"));
+                    model.image_newline       = get_tensor(TN_IMAGE_NEWLINE, false);
+                    model.view_seperator      = get_tensor(TN_IMAGE_SEPERATOR);
+                    model.fc_w                = get_tensor(string_format(TN_MM_PROJECTOR, "weight"));
+                    model.fc_b                = get_tensor(string_format(TN_MM_PROJECTOR, "bias"));
+                    model.resample_query_768  = get_tensor(string_format(TN_RESMPL_QUERY, 768, "weight"), false);
+                    model.resample_query_1024 = get_tensor(string_format(TN_RESMPL_QUERY, 1024, "weight"), false);
                  } break;
             case PROJECTOR_TYPE_LFM2A:
                 {
@@ -3609,10 +3617,18 @@ bool clip_image_preprocess(struct clip_ctx * ctx, const clip_image_u8 * img, str
                 }
             } break;
         case PROJECTOR_TYPE_DEEPSEEKOCR:
+        case PROJECTOR_TYPE_DEEPSEEKOCR2:
             {
-                const std::vector native_resolutions = {
-                    /*512 tiny , 640 small, */ 1024 /* base */, 1280 /* large */
-                };
+                std::vector<int> native_resolutions;
+                if (ctx->proj_type() == PROJECTOR_TYPE_DEEPSEEKOCR) {
+                    native_resolutions = {
+                        /*512 tiny , 640 small, */ 1024 /* base */, 1280 /* large */
+                    };
+                } else {
+                    native_resolutions = {
+                         1024 /* base */, 1280 /* large */
+                    };
+                }
                 // original image size
                 const int orig_w = original_size.width;
                 const int orig_h = original_size.height;
@@ -3934,6 +3950,14 @@ int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * im
             int h = static_cast<int>(std::sqrt(static_cast<float>(n_patches)));
             n_patches = h * (h + 1) + 1;
         } break;
+        case PROJECTOR_TYPE_DEEPSEEKOCR2:
+        {
+            n_patches /= 16;
+            n_patches += 1;
+            if (n_patches > 257) {
+                n_patches = 257;
+            }
+        }break;
         case PROJECTOR_TYPE_LFM2A:
             {
                 n_patches = ((((img->nx + 1) / 2) + 1) / 2 + 1) / 2;
@@ -4292,6 +4316,7 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
                 set_input_i32("patches", patches);
             } break;
         case PROJECTOR_TYPE_DEEPSEEKOCR:
+        case PROJECTOR_TYPE_DEEPSEEKOCR2:
             {
                 GGML_ASSERT(pos_w == pos_h);
 
@@ -4501,6 +4526,7 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
         case PROJECTOR_TYPE_COGVLM:
             return ctx->model.mm_4h_to_h_w->ne[1];
         case PROJECTOR_TYPE_DEEPSEEKOCR:
+        case PROJECTOR_TYPE_DEEPSEEKOCR2:
             return ctx->model.fc_w->ne[1];
         case PROJECTOR_TYPE_LFM2A:
             return ctx->model.position_embeddings->ne[0];

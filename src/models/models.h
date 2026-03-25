@@ -488,6 +488,24 @@ struct llm_build_phi3 : public llm_graph_context {
 
 struct llm_build_phi4flash : public llm_build_mamba_base {
     llm_build_phi4flash(const llama_model & model, const llm_graph_params & params);
+    private:
+    void write_kv_iswa(
+            llm_graph_input_attn_kv_iswa * inp,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
+            int il);
+
+    ggml_tensor * read_k_iswa(
+            llm_graph_input_attn_kv_iswa * inp,
+            int il);
+
+    ggml_tensor * read_v_iswa(
+            llm_graph_input_attn_kv_iswa * inp,
+            int il);
+
+    ggml_tensor * get_kq_mask_iswa(
+            llm_graph_input_attn_kv_iswa * inp,
+            int il);
 };
 
 struct llm_build_plamo2 : public llm_build_mamba_base {

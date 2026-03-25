@@ -1031,6 +1031,13 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.SSM_OUT:                   "blk.{bid}.ssm_out",
     MODEL_TENSOR.SSM_ALPHA:                 "blk.{bid}.ssm_alpha",            # qwen3.5
     MODEL_TENSOR.SSM_BETA_ALPHA:            "blk.{bid}.ssm_ba",
+    MODEL_TENSOR.GMU_IN:                    "blk.{bid}.gmu_in",
+    MODEL_TENSOR.GMU_OUT:                   "blk.{bid}.gmu_out",
+    MODEL_TENSOR.ATTN_LAMBDA_Q1:            "blk.{bid}.attn_lambda_q1",
+    MODEL_TENSOR.ATTN_LAMBDA_Q2:            "blk.{bid}.attn_lambda_q2",
+    MODEL_TENSOR.ATTN_LAMBDA_K1:            "blk.{bid}.attn_lambda_k1",
+    MODEL_TENSOR.ATTN_LAMBDA_K2:            "blk.{bid}.attn_lambda_k2",
+    MODEL_TENSOR.ATTN_SUBLN:                "blk.{bid}.attn_subln",
     MODEL_TENSOR.SSM_CONV1D_Q:              "blk.{bid}.ssm_conv1d_q",         # Kimi Linear
     MODEL_TENSOR.SSM_CONV1D_K:              "blk.{bid}.ssm_conv1d_k",         # Kimi Linear
     MODEL_TENSOR.SSM_CONV1D_V:              "blk.{bid}.ssm_conv1d_v",         # Kimi Linear

@@ -5463,29 +5463,14 @@ class Phi4FlashModel(TextModel):
         self.sliding_window = self.hparams.get('sliding_window', 512)
 
     def set_gguf_parameters(self):
-        # 1. Standard Transformer Parameters
-        n_embd = self.find_hparam(["hidden_size", "n_embd"])
-        n_head = self.find_hparam(["num_attention_heads", "n_head"])
-        n_head_kv = self.find_hparam(["num_key_value_heads", "n_head_kv", "num_attention_heads"])
-        rms_eps = self.find_hparam(["layer_norm_eps", "rms_norm_eps"])
-        max_pos_embds = self.find_hparam(["max_position_embeddings", "n_positions"])
+        # 1. Let the base TextModel handle all standard transformer parameters 
+        # (n_embd, n_head, rms_eps, context_length, intermediate_size, etc.)
+        super().set_gguf_parameters()
+        
+        eps = self.hparams.get("rms_norm_eps", self.hparams.get("layer_norm_eps", 1e-5))
+        self.gguf_writer.add_float32("phi4flash.attention.layer_norm_rms_epsilon", eps)
 
-        # FIX: Extract intermediate_size (n_ff)
-        n_ff = self.find_hparam(["intermediate_size"])
-
-        self.gguf_writer.add_embedding_length(n_embd)
-
-        # FIX: Write the feed-forward length to the GGUF so llama.cpp knows it's 20480 and not 0
-        self.gguf_writer.add_feed_forward_length(n_ff)
-
-        self.gguf_writer.add_block_count(self.block_count)
-        self.gguf_writer.add_head_count(n_head)
-        self.gguf_writer.add_head_count_kv(n_head_kv)
-        self.gguf_writer.add_layer_norm_rms_eps(rms_eps)
-        self.gguf_writer.add_context_length(max_pos_embds)
-        self.gguf_writer.add_file_type(self.ftype)
-
-        # 2. Phi-4-Flash Specific Parameters
+        # 2. Only explicitly add the custom Phi-4-Flash specific parameters
         layer_types = []
         for i in range(self.block_count):
             is_mamba = (i % self.mb_per_layer == 0)
@@ -5513,32 +5498,19 @@ class Phi4FlashModel(TextModel):
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
         import torch
-        import numpy as np
-
-        # Helper to ensure tensor is transposed in actual memory layout
-        def force_transpose_2d(tensor):
-            """Force transpose with contiguous memory layout via numpy"""
-            # Convert to numpy (forces materialization)
-            np_array = tensor.cpu().numpy()
-            # Transpose in numpy (creates new array with transposed data)
-            np_transposed = np.ascontiguousarray(np_array.T)
-            # Convert back to torch
-            return torch.from_numpy(np_transposed)
-
-        # Map general tensors (NO transpose for embeddings/norms)
-        if name == "model.embed_tokens.weight":
-            return [("token_embd.weight", data_torch)]
-        if name == "model.final_layernorm.weight":
-            return [("output_norm.weight", data_torch)]
-        if name == "model.final_layernorm.bias":
-            return [("output_norm.bias", data_torch)]
-        if name == "lm_head.weight":
-            return []  # Skip, tied to embed_tokens
-
-        if not name.startswith("model.layers.") or bid is None:
-            return super().modify_tensors(data_torch, name, bid)
+        
+        # 1. Skip standard layers - let super() handle MLPs, Embeddings, and Norms.
+        # The base class already natively maps and transposes these correctly!
+        if bid is None or not name.startswith("model.layers."):
+            yield from super().modify_tensors(data_torch, name, bid)
+            return
 
         rest = name.split(f"model.layers.{bid}.")[-1]
+
+        # Ignore standard block norms and MLPs, let the base class map them to blk.{bid}.attn_norm / ffn_up etc.
+        if rest.startswith(("input_layernorm", "post_attention_layernorm", "mlp")):
+            yield from super().modify_tensors(data_torch, name, bid)
+            return
 
         # Determine layer type
         is_mamba = (bid % self.mb_per_layer == 0)
@@ -5551,140 +5523,85 @@ class Phi4FlashModel(TextModel):
         else:
             layer_type = 3 if is_mamba else 4
 
-        # Shared block normalizations (NO transpose for norms/biases)
-        if rest == "input_layernorm.weight":
-            return [(f"blk.{bid}.attn_norm.weight", data_torch)]
-        if rest == "input_layernorm.bias":
-            return [(f"blk.{bid}.attn_norm.bias", data_torch)]
-        if rest == "post_attention_layernorm.weight":
-            return [(f"blk.{bid}.ffn_norm.weight", data_torch)]
-        if rest == "post_attention_layernorm.bias":
-            return [(f"blk.{bid}.ffn_norm.bias", data_torch)]
-
-        # MLP (TRANSPOSE all weight matrices!)
-        # Check what your HF model actually has - could be gate_proj/up_proj/down_proj
-        # or fc1/fc2/fc3, etc.
-        if rest == "mlp.gate_up_proj.weight":
-            # Combined gate+up projection [2*n_ff, n_embd]
-            return [(f"blk.{bid}.ffn_up.weight", force_transpose_2d(data_torch))]
-        elif rest == "mlp.up_proj.weight":
-            return [(f"blk.{bid}.ffn_up.weight", force_transpose_2d(data_torch))]
-        elif rest == "mlp.down_proj.weight":
-            return [(f"blk.{bid}.ffn_down.weight", force_transpose_2d(data_torch))]
-        # Alternative naming
-        elif rest == "mlp.fc1.weight":
-            # Keep combined [2*n_ff, n_embd] — LLM_FFN_SWIGLU splits it internally
-            # No force_transpose_2d — ggml reversal gives ne=[n_embd, 2*n_ff]
-            return [(f"blk.{bid}.ffn_up.weight", data_torch)]
-        elif rest == "mlp.fc2.weight":
-            # FIX: Remove force_transpose_2d!
-            return [(f"blk.{bid}.ffn_down.weight", data_torch)]
-
         # ==================================================
         # MAMBA LAYERS (type 0)
         # ==================================================
-        if layer_type == 0:
+        if layer_type == 0 and rest.startswith("attn."):
             if rest == "attn.in_proj.weight":
-                # Remove force_transpose_2d — ggml dimension reversal gives correct ne=[2560,10240]
-                return [(f"blk.{bid}.ssm_in.weight", data_torch)]
-
-            if rest == "attn.conv1d.weight":
-                # print(f"Layer {bid}: conv1d.weight input shape: {data_torch.shape}")
-
-                # PyTorch shape is [5120, 1, 4].
-                # Remove the channel dimension (dim 1) to get [5120, 4]
-                tensor = data_torch.squeeze(1)
-
-                # DO NOT transpose! ggml automatically reverses dimensions when loading.
-                # A PyTorch tensor of shape [5120, 4] will correctly become a ggml tensor
-                # with dimensions ne = [4, 5120], which is exactly what llama.cpp expects.
-
-                # Just ensure it's contiguous in memory before returning
-                if not tensor.is_contiguous():
-                    tensor = tensor.contiguous()
-
-                # print(f"Layer {bid}: final shape: {tensor.shape}")
-                return [(f"blk.{bid}.ssm_conv1d.weight", tensor)]
-            
-            if rest == "attn.conv1d.bias":
-                # Bias stays 1D
-                return [(f"blk.{bid}.ssm_conv1d.bias", data_torch)]
-
-            if rest == "attn.x_proj.weight":
-                # Remove force_transpose_2d — gives ne=[5120,192]
-                return [(f"blk.{bid}.ssm_x.weight", data_torch)]
-
-            if rest == "attn.dt_proj.weight":
-                # Remove force_transpose_2d — gives ne=[160,5120]
-                return [(f"blk.{bid}.ssm_dt.weight", data_torch)]
-
-            if rest == "attn.dt_proj.bias":
-                return [(f"blk.{bid}.ssm_dt.bias", data_torch)]
-
-            if rest == "attn.A_log":
-                # Convert A_log -> A = -exp(A_log)
-                # HF: [d_inner, d_state] -> llama.cpp: [d_state, d_inner]
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.SSM_IN, bid), data_torch)
+            elif rest == "attn.conv1d.weight":
+                tensor = data_torch.squeeze(1).contiguous()
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.SSM_CONV1D, bid), tensor)
+            elif rest == "attn.conv1d.bias":
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.SSM_CONV1D, bid, suffix=".bias"), data_torch)
+            elif rest == "attn.x_proj.weight":
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.SSM_X, bid), data_torch)
+            elif rest == "attn.dt_proj.weight":
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.SSM_DT, bid), data_torch)
+            elif rest == "attn.dt_proj.bias":
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.SSM_DT, bid, suffix=".bias"), data_torch)
+            elif rest == "attn.A_log":
                 A = -torch.exp(data_torch.float())
-                return [(f"blk.{bid}.ssm_a", A)]
-
-            if rest == "attn.D":
-                return [(f"blk.{bid}.ssm_d", data_torch)]
-
-            if rest == "attn.out_proj.weight":
-                # Remove force_transpose_2d — gives ne=[5120,2560]
-                return [(f"blk.{bid}.ssm_out.weight", data_torch)]
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.SSM_A, bid, suffix=""), A)
+            elif rest == "attn.D":
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.SSM_D, bid, suffix=""), data_torch)
+            elif rest == "attn.out_proj.weight":
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.SSM_OUT, bid), data_torch)
+            else:
+                yield from super().modify_tensors(data_torch, name, bid)
+            return
 
         # ==================================================
         # GMU LAYERS (type 3)
         # ==================================================
-        elif layer_type == 3:
+        elif layer_type == 3 and rest.startswith("attn."):
+            # We keep these as manual strings since GMU specific enums likely 
+            # don't exist in constants.py yet, but we use yield to maintain the pattern.
             if rest == "attn.in_proj.weight":
-                # HF: [d_inner, n_embd] -> llama.cpp: [n_embd, d_inner]
-                return [(f"blk.{bid}.gmu_in.weight", data_torch)]
-
-            if rest == "attn.out_proj.weight":
-                # HF: [n_embd, d_inner] -> llama.cpp: [d_inner, n_embd]
-                return [(f"blk.{bid}.gmu_out.weight", data_torch)]
+                yield (f"blk.{bid}.gmu_in.weight", data_torch)
+            elif rest == "attn.out_proj.weight":
+                yield (f"blk.{bid}.gmu_out.weight", data_torch)
+            else:
+                yield from super().modify_tensors(data_torch, name, bid)
+            return
 
         # ==================================================
         # ATTENTION LAYERS (types 1, 2, 4)
         # ==================================================
-        elif layer_type in [1, 2, 4]:
+        elif layer_type in [1, 2, 4] and rest.startswith("attn."):
             if rest == "attn.Wqkv.weight":
                 w = data_torch
                 head_dim   = 64
                 n_q_heads  = 40
                 n_kv_heads = 20
-                q_size = n_q_heads  * head_dim  # 2560
-                k_size = n_kv_heads * head_dim  # 1280
+                q_size = n_q_heads  * head_dim
+                k_size = n_kv_heads * head_dim
 
                 def reorder(block, n_heads):
                     h = block.reshape(n_heads, head_dim, block.shape[-1])
                     return torch.cat([h[0::2], h[1::2]], dim=0).reshape(n_heads * head_dim, block.shape[-1]).contiguous()
 
                 if w.shape[0] == q_size:
-                    # Cross-attention layers (type 4): Q only, no K/V block
                     result = reorder(w, n_q_heads)
                 else:
-                    # SWA (type 1) and full-attn (type 2): Q | K | V
                     q_block = w[:q_size]
                     k_block = w[q_size : q_size + k_size]
                     v_block = w[q_size + k_size:]
                     result = torch.cat([
                         reorder(q_block, n_q_heads),
                         reorder(k_block, n_kv_heads),
-                        v_block,                    # V is NOT reordered
+                        v_block,
                     ], dim=0).contiguous()
 
-                return [(f"blk.{bid}.attn_qkv.weight", result)]
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_QKV, bid), result)
 
-            if rest == "attn.Wqkv.bias":
+            elif rest == "attn.Wqkv.bias":
                 b = data_torch
                 head_dim   = 64
                 n_q_heads  = 40
                 n_kv_heads = 20
-                q_size = n_q_heads  * head_dim  # 2560
-                k_size = n_kv_heads * head_dim  # 1280
+                q_size = n_q_heads  * head_dim
+                k_size = n_kv_heads * head_dim
 
                 def reorder_bias(block, n_heads):
                     h = block.reshape(n_heads, head_dim)
@@ -5696,34 +5613,28 @@ class Phi4FlashModel(TextModel):
                     result = torch.cat([
                         reorder_bias(b[:q_size], n_q_heads),
                         reorder_bias(b[q_size : q_size + k_size], n_kv_heads),
-                        b[q_size + k_size:],        # V bias NOT reordered
+                        b[q_size + k_size:],
                     ], dim=0).contiguous()
 
-                return [(f"blk.{bid}.attn_qkv.bias", result)]
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_QKV, bid, suffix=".bias"), result)
 
-            # Lambda parameters (1D vectors, no transpose)
-            if rest == "attn.inner_cross_attn.lambda_q1":
-                return [(f"blk.{bid}.attn_lambda_q1.weight", data_torch)]
-            if rest == "attn.inner_cross_attn.lambda_q2":
-                return [(f"blk.{bid}.attn_lambda_q2.weight", data_torch)]
-            if rest == "attn.inner_cross_attn.lambda_k1":
-                return [(f"blk.{bid}.attn_lambda_k1.weight", data_torch)]
-            if rest == "attn.inner_cross_attn.lambda_k2":
-                return [(f"blk.{bid}.attn_lambda_k2.weight", data_torch)]
+            elif rest == "attn.out_proj.weight":
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_OUT, bid), data_torch)
+            elif rest == "attn.out_proj.bias":
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_OUT, bid, suffix=".bias"), data_torch)
+            elif rest.startswith("attn.inner_cross_attn."):
+                sub_name = rest.split("attn.inner_cross_attn.")[-1]
+                if sub_name == "subln.weight":
+                    yield (f"blk.{bid}.attn_subln.weight", data_torch)
+                elif sub_name.startswith("lambda_"):
+                    yield (f"blk.{bid}.attn_{sub_name}.weight", data_torch)
+                else:
+                    yield from super().modify_tensors(data_torch, name, bid)
+            else:
+                yield from super().modify_tensors(data_torch, name, bid)
+            return
 
-            # SubLN (1D, no transpose)
-            if rest == "attn.inner_cross_attn.subln.weight":
-                return [(f"blk.{bid}.attn_subln.weight", data_torch)]
-
-            # Output projection
-            if rest == "attn.out_proj.weight":
-                # HF: [n_embd, n_embd] -> llama.cpp: [n_embd, n_embd] (square, but still transpose!)
-                return [(f"blk.{bid}.attn_output.weight", data_torch)]
-
-            if rest == "attn.out_proj.bias":
-                return [(f"blk.{bid}.attn_output.bias", data_torch)]
-
-        return super().modify_tensors(data_torch, name, bid)
+        yield from super().modify_tensors(data_torch, name, bid)
 
 
 @ModelBase.register("PlamoForCausalLM")

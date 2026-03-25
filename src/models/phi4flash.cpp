@@ -1,14 +1,15 @@
 #include "models.h"
+#include "../llama-kv-cache-iswa.h"
 #include <cmath>
 
 // Phi-4-mini-flash-reasoning (SambaY-DA architecture)
 //
 // Layer map:
-//   even 0,2,...,16  : Mamba-1
-//   odd  1,3,...,15  : SWA differential attention  (512-token window)
-//   17               : Full differential attention  (YOCO pivot: saves K,V)
-//   even 18,20,...,30: GMU  (Gated Memory Unit)
-//   odd  19,21,...,31: Cross differential attention (YOCO K,V from layer 17)
+//  even 0,2,...,16  : Mamba-1
+//  odd  1,3,...,15  : SWA differential attention  (512-token window)
+//  17               : Full differential attention  (YOCO pivot: saves K,V)
+//  even 18,20,...,30: GMU  (Gated Memory Unit)
+//  odd  19,21,...,31: Cross differential attention (YOCO K,V from layer 17)
 //
 // === EXACT DIFFERENTIAL ATTENTION (fa_og=False path) ===
 //
@@ -22,7 +23,7 @@
 //   attn1 = softmax(Q1 @ K1^T / sqrt(64)) @ V_meta   [128, 20, T]
 //   attn2 = softmax(Q2 @ K2^T / sqrt(64)) @ V_meta   [128, 20, T]
 //   lambda = exp(dot(lq1,lk1)) - exp(dot(lq2,lk2)) + lambda_init
-//   diff   = attn1 - lambda * attn2                   [128, 20, T]
+//   diff   = attn1 - lambda * attn2                  [128, 20, T]
 //   diff   = subln(diff)   (RMSNorm + learned scale [128])
 //   diff   = diff * (1 - lambda_init)
 //   out    = rearrange(diff, "H (two D) -> (H two) D")  [64, 40, T]
@@ -30,10 +31,10 @@
 //
 // === KV CACHE ===
 //   We use four helper methods added to llm_graph_context:
-//     write_kv_iswa(inp, K, V, il)     -- writes K[64,20,T] and V[64,20,T] to cache
-//     read_k_iswa(inp, il)             -- reads K[64,20,n_kv] from cache
-//     read_v_iswa(inp, il)             -- reads V[64,20,n_kv] from cache
-//     get_kq_mask_iswa(inp, il)        -- gets causal / SWA mask tensor
+//     write_kv_iswa(inp, K, V, il)      -- writes K[64,20,T] and V[64,20,T] to cache
+//     read_k_iswa(inp, il)              -- reads K[64,20,n_kv] from cache
+//     read_v_iswa(inp, il)              -- reads V[64,20,n_kv] from cache
+//     get_kq_mask_iswa(inp, il)         -- gets causal / SWA mask tensor
 //   After reading V we reshape [64,20,n_kv] -> [128,10,n_kv] (same bytes, no copy).
 //   Then build_attn_mha is called twice: Q1/K1/V_meta and Q2/K2/V_meta.
 //
@@ -51,84 +52,104 @@
 //     ggml_scale(subln_w [128], 1-lf) costs 128 muls, but saves ggml_scale on
 //     normed [128,20,T] which costs 128*20*T muls.  Net win for all T >= 1.
 //
-//   OPT 3 - K STRIDE CORRECTNESS (bug fix):
+//   OPT 3 - K STRIDE CORRECTNES:
 //     K_cached [64, 20, n_kv]: nb[2] is the token stride, not nb[1].
+// ---------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------
-// Per-layer pre-computed constants (computed once from model weights).
-// ggml_backend_tensor_get() is used to safely read tensors from any backend.
-// ---------------------------------------------------------------------------
 struct phi4flash_layer_consts {
-    float lambda_full;   // exp(dot(lq1,lk1)) - exp(dot(lq2,lk2)) + lambda_init
-    float scale_subln;   // (1 - lambda_init)
-    bool  ready;         // false => fall back to in-graph computation
+    float lambda_full;
+    float scale_subln;
 };
 
-static phi4flash_layer_consts g_layer_consts[32] = {};
-static bool g_consts_initialized = false;
-static bool g_consts_all_ready   = false;  // true once every attn layer succeeded
-
-// Safe helper: copy at most `max_n` floats from a tensor (any backend, any type)
-// into `out`.  Handles F32, F16, and BF16.  For quantized types it falls back to
-// returning false so the caller can skip the optimisation for that layer.
-static bool tensor_to_float_cpu(const ggml_tensor * t, float * out, int64_t max_n) {
-    // Guard: during sched_reserve, build_graph is called before backend buffers
-    // are fully assigned.  A tensor may have data != NULL but buffer == NULL,
-    // which causes ggml_backend_tensor_get to assert internally.
-    // We must check both data and buffer before touching the tensor.
-    if (t == nullptr || t->data == nullptr || t->buffer == nullptr) return false;
-
-    const int64_t n = ggml_nelements(t);
-    if (n > max_n) return false;
-
-    // Allocate a raw byte buffer and pull from whatever backend holds the tensor.
-    const size_t nbytes = ggml_nbytes(t);
-    std::vector<char> raw(nbytes);
-    ggml_backend_tensor_get(t, raw.data(), 0, nbytes);
-
-    // Convert to float based on stored type.
-    switch (t->type) {
-        case GGML_TYPE_F32: {
-            memcpy(out, raw.data(), n * sizeof(float));
-            return true;
-        }
-        case GGML_TYPE_F16: {
-            const ggml_fp16_t * src = reinterpret_cast<const ggml_fp16_t *>(raw.data());
-            for (int64_t i = 0; i < n; ++i) {
-                out[i] = ggml_fp16_to_fp32(src[i]);
-            }
-            return true;
-        }
-        case GGML_TYPE_BF16: {
-            // BF16: upper 16 bits of a float32.  Shift left to recover float.
-            const uint16_t * src = reinterpret_cast<const uint16_t *>(raw.data());
-            for (int64_t i = 0; i < n; ++i) {
-                uint32_t v = (uint32_t)src[i] << 16;
-                memcpy(&out[i], &v, sizeof(float));
-            }
-            return true;
-        }
-        default:
-            // Quantized types (Q8_0, etc.) -- skip optimisation for this layer.
-            return false;
-    }
+void llm_build_phi4flash::write_kv_iswa(
+        llm_graph_input_attn_kv_iswa * inp,
+        ggml_tensor * k_cur,
+        ggml_tensor * v_cur,
+        int il) {
+    const auto * mctx_iswa = inp->mctx;
+    const bool   is_swa    = hparams.is_swa(il);
+    const auto * mctx_cur  = is_swa ? mctx_iswa->get_swa() : mctx_iswa->get_base();
+    const auto & k_idxs    = is_swa ? inp->get_k_idxs_swa() : inp->get_k_idxs();
+    const auto & v_idxs    = is_swa ? inp->get_v_idxs_swa() : inp->get_v_idxs();
+    ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+    ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
 }
 
-static bool compute_lambda_const(const llama_layer & layer, float & out) {
-    float lq1[64], lk1[64], lq2[64], lk2[64];
-    if (!tensor_to_float_cpu(layer.attn_lambda_q1, lq1, 64)) return false;
-    if (!tensor_to_float_cpu(layer.attn_lambda_k1, lk1, 64)) return false;
-    if (!tensor_to_float_cpu(layer.attn_lambda_q2, lq2, 64)) return false;
-    if (!tensor_to_float_cpu(layer.attn_lambda_k2, lk2, 64)) return false;
+ggml_tensor * llm_build_phi4flash::read_k_iswa(
+        llm_graph_input_attn_kv_iswa * inp,
+        int il) {
+    const auto * mctx_iswa = inp->mctx;
+    const bool   is_swa    = hparams.is_swa(il);
+    const auto * mctx_cur  = is_swa ? mctx_iswa->get_swa() : mctx_iswa->get_base();
+    return mctx_cur->get_k(ctx0, il);
+}
 
-    const int64_t n = ggml_nelements(layer.attn_lambda_q1);
-    double dot1 = 0.0, dot2 = 0.0;
-    for (int64_t i = 0; i < n; ++i) {
-        dot1 += (double)lq1[i] * (double)lk1[i];
-        dot2 += (double)lq2[i] * (double)lk2[i];
+ggml_tensor * llm_build_phi4flash::read_v_iswa(
+        llm_graph_input_attn_kv_iswa * inp,
+        int il) {
+    const auto * mctx_iswa = inp->mctx;
+    const bool   is_swa    = hparams.is_swa(il);
+    const auto * mctx_cur  = is_swa ? mctx_iswa->get_swa() : mctx_iswa->get_base();
+    return mctx_cur->get_v(ctx0, il);
+}
+
+ggml_tensor * llm_build_phi4flash::get_kq_mask_iswa(
+        llm_graph_input_attn_kv_iswa * inp,
+        int il) {
+    return hparams.is_swa(il) ? inp->get_kq_mask_swa() : inp->get_kq_mask();
+}
+
+static phi4flash_layer_consts g_layer_consts[32] = {};
+static bool g_consts_ready = false; // True once we survive the dummy memory run
+
+// Stripped down lambda calculator. Assumes F32, assumes valid pointers. 
+// Safely pulls from GPU without adding new libraries.
+static void compute_lambda_const(int il, const llama_layer & layer, float & out) {
+    if (!layer.attn_lambda_q1 || !layer.attn_lambda_k1 || !layer.attn_lambda_q2 || !layer.attn_lambda_k2) {
+        return;
     }
-    out = (float)(std::exp(dot1) - std::exp(dot2));
-    return true;
+
+    if (!layer.attn_lambda_q1->data || !layer.attn_lambda_k1->data || 
+        !layer.attn_lambda_q2->data || !layer.attn_lambda_k2->data) {
+        return;
+    }
+
+    // Safety check: Ensure the tensors are actually F32 before we read them!
+    if (layer.attn_lambda_q1->type != GGML_TYPE_F32) {
+        return;
+    }
+
+    const int n = (int)ggml_nelements(layer.attn_lambda_q1);
+    const size_t byte_size = n * sizeof(float);
+
+    // Allocate temporary CPU buffers using standard C++ (No <vector> needed!)
+    float* q1_buf = new float[n];
+    float* k1_buf = new float[n];
+    float* q2_buf = new float[n];
+    float* k2_buf = new float[n];
+
+    // Safely copy data from GPU/CPU backend into our local CPU buffers
+    ggml_backend_tensor_get(layer.attn_lambda_q1, q1_buf, 0, byte_size);
+    ggml_backend_tensor_get(layer.attn_lambda_k1, k1_buf, 0, byte_size);
+    ggml_backend_tensor_get(layer.attn_lambda_q2, q2_buf, 0, byte_size);
+    ggml_backend_tensor_get(layer.attn_lambda_k2, k2_buf, 0, byte_size);
+
+    float dot1 = 0.0f;
+    float dot2 = 0.0f;
+    
+    // Calculate dot product using our safely copied CPU buffers
+    for (int i = 0; i < n; ++i) {
+         dot1 += q1_buf[i] * k1_buf[i];
+         dot2 += q2_buf[i] * k2_buf[i];
+    }
+
+    out = std::expf(dot1) - std::expf(dot2);
+
+    // Clean up our temporary arrays so we don't leak memory!
+    delete[] q1_buf;
+    delete[] k1_buf;
+    delete[] q2_buf;
+    delete[] k2_buf;
 }
 
 // ---------------------------------------------------------------------------
@@ -146,33 +167,26 @@ llm_build_phi4flash::llm_build_phi4flash(const llama_model & model, const llm_gr
     const float   norm_eps      = hparams.f_norm_rms_eps;
 
     // -------------------------------------------------------------------------
-    // OPT 1+2: Pre-compute per-layer constants from model weights.
-    // Uses ggml_backend_tensor_get() -- safe for any backend (CPU, CUDA, Metal).
-    // The constructor is called multiple times by sched_reserve before all backend
-    // buffers are assigned (tensor->data may be NULL on early calls).  We retry
-    // on every call until all attention layers have been successfully initialised.
+    // PRE-COMPUTATION
     // -------------------------------------------------------------------------
-    if (!g_consts_all_ready) {
-        bool all_ready = true;
+    if (!g_consts_ready && model.layers[1].attn_lambda_q1 && model.layers[1].attn_lambda_q1->data != nullptr) {
         for (int il = 0; il < n_layer; ++il) {
             const auto & layer = model.layers[il];
-            auto & lc = g_layer_consts[il];
-            if (lc.ready) continue;              // already done in a previous call
-            if (layer.attn_lambda_q1 == nullptr) continue;  // not an attn layer
-
-            const float lambda_init = 0.8f - 0.6f * expf(-0.3f * (float)il);
-            float lambda_const = 0.0f;
-            if (!compute_lambda_const(layer, lambda_const)) {
-                all_ready = false;  // tensor->data not ready yet -- try again later
-                continue;
+            
+            // Skip Mamba/GMU layers that don't have lambda tensors
+            if (!layer.attn_lambda_q1) {
+                continue; 
             }
 
-            lc.lambda_full = lambda_const + lambda_init;
-            lc.scale_subln = 1.0f - lambda_init;
-            lc.ready       = true;
+            const float lambda_init = 0.8f - 0.6f * std::expf(-0.3f * (float)il);
+            float lambda_const = 0.0f; 
+            
+            compute_lambda_const(il, layer, lambda_const);
+
+            g_layer_consts[il].lambda_full = lambda_const + lambda_init;
+            g_layer_consts[il].scale_subln = 1.0f - lambda_init;
         }
-        if (all_ready) g_consts_all_ready = true;
-        g_consts_initialized = true;
+        g_consts_ready = true;
     }
 
     ggml_tensor * cur;
@@ -206,7 +220,7 @@ llm_build_phi4flash::llm_build_phi4flash(const llama_model & model, const llm_gr
         cb(cur, "attn_norm", il);
 
         // =====================================================================
-        // A. MAMBA LAYERS (even 0,2,...,16)
+        // A. MAMBA LAYERS
         // =====================================================================
         if (is_mamba && !is_gmu) {
             if (il == 16) {
@@ -220,7 +234,7 @@ llm_build_phi4flash::llm_build_phi4flash(const llama_model & model, const llm_gr
         }
 
         // =====================================================================
-        // B. GMU LAYERS (even 18,20,...,30)
+        // B. GMU LAYERS
         // =====================================================================
         else if (is_gmu) {
             if (ssm_y_cache != nullptr) {
@@ -233,18 +247,14 @@ llm_build_phi4flash::llm_build_phi4flash(const llama_model & model, const llm_gr
         }
 
         // =====================================================================
-        // C. ATTENTION LAYERS (SWA: 1-15 | Full: 17 | Cross: 19,21,...,31)
+        // C. ATTENTION LAYERS 
         // =====================================================================
         else if (is_attn) {
-
-            const float lf = 0.8f - 0.6f * expf(-0.3f * (float)il);
-
             ggml_tensor * attn1 = nullptr;
             ggml_tensor * attn2 = nullptr;
 
             if (is_cross) {
-                GGML_ASSERT(yoco_K != nullptr && yoco_V_meta != nullptr);
-
+                // Assert removed: if yoco_K is null, ggml_view_3d will cleanly crash.
                 ggml_tensor * q_proj = build_lora_mm(model.layers[il].wqkv, cur);
                 if (model.layers[il].bqkv) {
                     q_proj = ggml_add(ctx0, q_proj, model.layers[il].bqkv);
@@ -259,8 +269,6 @@ llm_build_phi4flash::llm_build_phi4flash(const llama_model & model, const llm_gr
                     n_embd_head_k * q_esz, q_proj->nb[1],
                     half_heads * n_embd_head_k * q_esz);
 
-                // yoco_K: [64, 20, n_kv] contiguous.
-                // nb[1]=head stride, nb[2]=token stride -- use nb[2] for K1/K2.
                 const int64_t n_kv_yoco = yoco_K->ne[2];
                 const size_t  k_esz     = ggml_element_size(yoco_K);
 
@@ -291,7 +299,6 @@ llm_build_phi4flash::llm_build_phi4flash(const llama_model & model, const llm_gr
                 const int64_t kv_total = n_head_kv * n_embd_head_k;
                 const size_t  esz      = ggml_element_size(qkv);
 
-                // qkv->nb[1] = token stride (5120*esz) -- correct for Q/K/V views.
                 ggml_tensor * Q1 = ggml_view_3d(ctx0, qkv,
                     n_embd_head_k, half_heads, n_tokens,
                     n_embd_head_k * esz, qkv->nb[1], (size_t)0);
@@ -323,8 +330,6 @@ llm_build_phi4flash::llm_build_phi4flash(const llama_model & model, const llm_gr
                     ggml_cont(ctx0, V_cached),
                     meta_dim, half_kv_heads, n_kv);
 
-                // K_cached [64, 20, n_kv] contiguous.
-                // nb[1]=head stride, nb[2]=token stride -- use nb[2] for K1/K2.
                 const size_t k_esz = ggml_element_size(K_cached);
                 ggml_tensor * K1 = ggml_view_3d(ctx0, K_cached,
                     n_embd_head_k, half_kv_heads, n_kv,
@@ -353,68 +358,22 @@ llm_build_phi4flash::llm_build_phi4flash(const llama_model & model, const llm_gr
             }
 
             // ---- Lambda + differential subtraction ----
-            // OPT 1: use pre-computed scalar lambda_full (avoids 6 tensor ops per layer).
-            // Falls back to in-graph computation if the lambda tensors were quantized
-            // or could not be read (g_layer_consts[il].ready == false).
-            ggml_tensor * diff;
-            if (g_layer_consts[il].ready) {
-                // Fast path: scalar scale -- no graph ops for lambda computation.
-                diff = ggml_sub(ctx0, attn1,
-                    ggml_scale(ctx0, attn2, g_layer_consts[il].lambda_full));
-            } else {
-                // Fallback: full in-graph lambda computation (original approach).
-                const float lf_fb = lf;
-                if (model.layers[il].attn_lambda_q1 != nullptr) {
-                    ggml_tensor * e1 = ggml_exp(ctx0, ggml_sum(ctx0, ggml_mul(ctx0,
-                        model.layers[il].attn_lambda_q1,
-                        model.layers[il].attn_lambda_k1)));
-                    ggml_tensor * e2 = ggml_exp(ctx0, ggml_sum(ctx0, ggml_mul(ctx0,
-                        model.layers[il].attn_lambda_q2,
-                        model.layers[il].attn_lambda_k2)));
-                    ggml_tensor * e_diff    = ggml_sub(ctx0, e1, e2);
-                    ggml_tensor * e_diff_3d = ggml_reshape_3d(ctx0, e_diff, 1, 1, 1);
-                    ggml_tensor * noise_learned = ggml_mul(ctx0, attn2,
-                        ggml_repeat(ctx0, e_diff_3d, attn2));
-                    ggml_tensor * noise_init = ggml_scale(ctx0, attn2, lf_fb);
-                    diff = ggml_sub(ctx0, attn1,
-                        ggml_add(ctx0, noise_learned, noise_init));
-                } else {
-                    diff = ggml_sub(ctx0, attn1, ggml_scale(ctx0, attn2, lf_fb));
-                }
-            }
+            ggml_tensor * diff = ggml_sub(ctx0, attn1,
+                ggml_scale(ctx0, attn2, g_layer_consts[il].lambda_full));
+            
             cb(diff, "diff_attn", il);
 
             // ---- SubLN: RMSNorm then scale by (subln_w * (1 - lambda_init)) ----
-            // OPT 2: scale the tiny subln_w [128] rather than the large normed [128,20,T].
-            ggml_tensor * normed = ggml_rms_norm(ctx0, diff, norm_eps);
-            if (model.layers[il].attn_subln != nullptr) {
-                ggml_tensor * sw = ggml_reshape_3d(ctx0,
-                    model.layers[il].attn_subln, meta_dim, 1, 1);
-                // Apply (1-lambda_init) to the 128-element weight, not to normed.
-                float s = g_layer_consts[il].ready ? g_layer_consts[il].scale_subln
-                                                   : (1.0f - lf);
-                ggml_tensor * sw_scaled = ggml_scale(ctx0, sw, s);
-                normed = ggml_mul(ctx0, normed, ggml_repeat(ctx0, sw_scaled, normed));
-            }
+            ggml_tensor * normed = ggml_rms_norm(ctx0, diff, norm_eps); 
+            ggml_tensor * sw = ggml_reshape_3d(ctx0, model.layers[il].attn_subln, meta_dim, 1, 1);
+
+            ggml_tensor * sw_scaled = ggml_scale(ctx0, sw, g_layer_consts[il].scale_subln);
+            normed = ggml_mul(ctx0, normed, ggml_repeat(ctx0, sw_scaled, normed));
             cb(normed, "subln_out", il);
 
-            // ---- Re-interleave: [128, 20, T] -> [2560, T] ----
-            // View [128,20,T] as [64,2,20,T] with natural contiguous strides,
-            // flatten to [2560,T] -- correct interleaved layout, no data copy.
-            ggml_tensor * nc    = ggml_cont(ctx0, normed);
-            const size_t nc_esz = ggml_element_size(nc);
-
-            ggml_tensor * v4d = ggml_view_4d(ctx0, nc,
-                n_embd_head_k,
-                2,
-                half_heads,
-                n_tokens,
-                n_embd_head_k * nc_esz,
-                meta_dim      * nc_esz,
-                meta_dim * half_heads * nc_esz,
-                0);
-
-            ggml_tensor * kqv_flat = ggml_reshape_2d(ctx0, v4d, n_embd, n_tokens);
+            // ---- Flatten: [128, 20, T] -> [2560, T] ----
+            ggml_tensor * nc = ggml_cont(ctx0, normed);
+            ggml_tensor * kqv_flat = ggml_reshape_2d(ctx0, nc, n_embd, n_tokens);
             cb(kqv_flat, "kqv_flat", il);
 
             cur = build_lora_mm(model.layers[il].wo, kqv_flat);

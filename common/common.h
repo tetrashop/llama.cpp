@@ -555,6 +555,10 @@ struct common_params {
 
     bool single_turn       = false; // single turn chat conversation
 
+    // remote server endpoint for CLI (e.g. "http://localhost:8080")
+    // when set, CLI connects to a running server instead of loading a model
+    std::string endpoint   = "";                                                                   // NOLINT
+
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 

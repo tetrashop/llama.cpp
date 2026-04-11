@@ -2,14 +2,11 @@
 #include "common.h"
 #include "arg.h"
 #include "console.h"
-#include "fit.h"
-// #include "log.h"
+#include "log.h"
 
-#include "server-common.h"
-#include "server-context.h"
-#include "server-task.h"
+#include <nlohmann/json.hpp>
 
-#include "cli-remote.h"
+#include "cli-backend.h"
 
 #include <array>
 #include <atomic>
@@ -54,224 +51,6 @@ static void signal_handler(int) {
     g_is_interrupted.store(true);
 }
 #endif
-
-//
-// Local backend — wraps server_context (original behavior)
-//
-
-struct cli_backend_local : cli_backend {
-    server_context ctx_server;
-    std::vector<raw_buffer> input_files;
-    json chat_messages = json::array();
-    task_params defaults;
-    bool verbose_prompt;
-    std::thread inference_thread;
-
-    cli_backend_local(const common_params & params) {
-        defaults.sampling    = params.sampling;
-        defaults.speculative = params.speculative;
-        defaults.n_keep      = params.n_keep;
-        defaults.n_predict   = params.n_predict;
-        defaults.antiprompt  = params.antiprompt;
-
-        defaults.stream = true;
-        defaults.timings_per_token = true;
-
-        verbose_prompt = params.verbose_prompt;
-    }
-
-    bool load_model(common_params & params) {
-        return ctx_server.load_model(params);
-    }
-
-    void start_loop() {
-        inference_thread = std::thread([this]() {
-            ctx_server.start_loop();
-        });
-    }
-
-    std::string get_model_name() const override {
-        return ctx_server.get_meta().model_name;
-    }
-
-    bool has_vision() const override {
-        return ctx_server.get_meta().has_inp_image;
-    }
-
-    bool has_audio() const override {
-        return ctx_server.get_meta().has_inp_audio;
-    }
-
-    std::string get_build_info() const override {
-        return ctx_server.get_meta().build_info;
-    }
-
-    std::string generate_completion(
-            const json & messages,
-            const common_params & /*params*/,
-            bool /*verbose_prompt_arg*/,
-            result_timings & out_timings) override {
-        chat_messages = messages;
-        server_response_reader rd = ctx_server.get_response_reader();
-        auto chat_params = format_chat();
-        {
-            server_task task = server_task(SERVER_TASK_TYPE_COMPLETION);
-            task.id         = rd.get_new_id();
-            task.index      = 0;
-            task.params     = defaults;
-            task.cli_prompt = chat_params.prompt;
-            task.cli_files  = input_files;
-            task.cli        = true;
-
-            task.params.chat_parser_params = common_chat_parser_params(chat_params);
-            task.params.chat_parser_params.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
-            if (!chat_params.parser.empty()) {
-                task.params.chat_parser_params.parser.load(chat_params.parser);
-            }
-
-            if (!chat_params.thinking_end_tag.empty()) {
-                const llama_vocab * vocab = llama_model_get_vocab(
-                    llama_get_model(ctx_server.get_llama_context()));
-
-                task.params.sampling.reasoning_budget_tokens = defaults.sampling.reasoning_budget_tokens;
-                task.params.sampling.generation_prompt = chat_params.generation_prompt;
-
-                if (!chat_params.thinking_start_tag.empty()) {
-                    task.params.sampling.reasoning_budget_start =
-                        common_tokenize(vocab, chat_params.thinking_start_tag, false, true);
-                }
-                task.params.sampling.reasoning_budget_end =
-                    common_tokenize(vocab, chat_params.thinking_end_tag, false, true);
-                task.params.sampling.reasoning_budget_forced =
-                    common_tokenize(vocab, defaults.sampling.reasoning_budget_message + chat_params.thinking_end_tag, false, true);
-            }
-
-            rd.post_task({std::move(task)});
-        }
-
-        if (verbose_prompt) {
-            console::set_display(DISPLAY_TYPE_PROMPT);
-            console::log("%s\n\n", chat_params.prompt.c_str());
-            console::set_display(DISPLAY_TYPE_RESET);
-        }
-
-        console::spinner::start();
-        server_task_result_ptr result = rd.next(should_stop);
-
-        console::spinner::stop();
-        std::string curr_content;
-        bool is_thinking = false;
-
-        while (result) {
-            if (should_stop()) {
-                break;
-            }
-            if (result->is_error()) {
-                json err_data = result->to_json();
-                if (err_data.contains("message")) {
-                    console::error("Error: %s\n", err_data["message"].get<std::string>().c_str());
-                } else {
-                    console::error("Error: %s\n", err_data.dump().c_str());
-                }
-                return curr_content;
-            }
-            auto res_partial = dynamic_cast<server_task_result_cmpl_partial *>(result.get());
-            if (res_partial) {
-                out_timings = std::move(res_partial->timings);
-                for (const auto & diff : res_partial->oaicompat_msg_diffs) {
-                    if (!diff.content_delta.empty()) {
-                        if (is_thinking) {
-                            console::log("\n[End thinking]\n\n");
-                            console::set_display(DISPLAY_TYPE_RESET);
-                            is_thinking = false;
-                        }
-                        curr_content += diff.content_delta;
-                        console::log("%s", diff.content_delta.c_str());
-                        console::flush();
-                    }
-                    if (!diff.reasoning_content_delta.empty()) {
-                        console::set_display(DISPLAY_TYPE_REASONING);
-                        if (!is_thinking) {
-                            console::log("[Start thinking]\n");
-                        }
-                        is_thinking = true;
-                        console::log("%s", diff.reasoning_content_delta.c_str());
-                        console::flush();
-                    }
-                }
-            }
-            auto res_final = dynamic_cast<server_task_result_cmpl_final *>(result.get());
-            if (res_final) {
-                out_timings = std::move(res_final->timings);
-                break;
-            }
-            result = rd.next(should_stop);
-        }
-        g_is_interrupted.store(false);
-        return curr_content;
-    }
-
-    std::string load_text_file(const std::string & fname) override {
-        std::ifstream file(fname, std::ios::binary);
-        if (!file) {
-            return "";
-        }
-        return std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-    }
-
-    json load_media_file(const std::string & fname) override {
-        std::ifstream file(fname, std::ios::binary);
-        if (!file) {
-            return json::object();
-        }
-        // for local backend, we just load into input_files and return the marker
-        raw_buffer buf;
-        buf.assign((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-
-        // detect media type for HTTP compatibility (also stored for local use)
-        input_files.push_back(std::move(buf));
-        // local backend doesn't use the JSON content part — it uses input_files directly
-        // but we return a non-empty JSON so the caller knows it succeeded
-        return json{{"loaded", true}};
-    }
-
-    common_chat_params format_chat() {
-        auto meta = ctx_server.get_meta();
-        auto & chat_params = meta.chat_params;
-
-        auto caps = common_chat_templates_get_caps(chat_params.tmpls.get());
-
-        common_chat_templates_inputs inputs;
-        inputs.messages              = common_chat_msgs_parse_oaicompat(chat_messages);
-        inputs.tools                 = {};
-        inputs.tool_choice           = COMMON_CHAT_TOOL_CHOICE_NONE;
-        inputs.json_schema           = "";
-        inputs.grammar               = "";
-        inputs.use_jinja             = chat_params.use_jinja;
-        inputs.parallel_tool_calls   = caps["supports_parallel_tool_calls"];
-        inputs.add_generation_prompt = true;
-        inputs.reasoning_format      = COMMON_REASONING_FORMAT_DEEPSEEK;
-        inputs.force_pure_content    = chat_params.force_pure_content;
-        inputs.enable_thinking       = chat_params.enable_thinking ? common_chat_templates_support_enable_thinking(chat_params.tmpls.get()) : false;
-
-        return common_chat_templates_apply(chat_params.tmpls.get(), inputs);
-    }
-
-    void terminate() override {
-        ctx_server.terminate();
-        if (inference_thread.joinable()) {
-            inference_thread.join();
-        }
-    }
-
-    llama_context * get_llama_context() const {
-        return ctx_server.get_llama_context();
-    }
-
-    server_context_meta get_meta() const {
-        return ctx_server.get_meta();
-    }
-};
 
 // TODO?: Make this reusable, enums, docs
 static const std::array<std::string_view, 7> cmds = {
@@ -409,8 +188,6 @@ int main(int argc, char ** argv) {
         console::error("please use llama-completion instead\n");
     }
 
-    const bool is_remote = !params.endpoint.empty();
-
     // TODO: avoid using atexit() here by making `console` a singleton
     console::init(params.simple_io, params.use_color);
     atexit([]() { console::cleanup(); });
@@ -434,42 +211,33 @@ int main(int argc, char ** argv) {
 
     // shared state between backend and the interactive loop
     json messages = json::array();
-    // for local backend: media files pending for the current user message
-    // for remote backend: OAI content parts for media
     std::vector<json> pending_media_parts;
+    bool was_generating = false;
 
-    std::unique_ptr<cli_backend> backend;
+    std::unique_ptr<cli_backend> backend = std::make_unique<cli_backend>();
 
-    if (is_remote) {
-        auto remote = std::make_unique<cli_backend_remote>(params.endpoint);
-        console::log("\nConnecting to %s ... ", params.endpoint.c_str());
+    // Connect to server - either external or spawn local
+    if (!params.endpoint.empty()) {
+        backend->endpoint_url = params.endpoint;
+        console::log("\nConnecting to %s ... ", backend->endpoint_url.c_str());
         console::spinner::start();
-        if (!remote->connect()) {
+        if (!backend->connect()) {
             console::spinner::stop();
             console::error("\nFailed to connect to server\n");
             return 1;
         }
         console::spinner::stop();
         console::log("connected\n");
-        backend = std::move(remote);
     } else {
-        auto local = std::make_unique<cli_backend_local>(params);
-
-        llama_backend_init();
-        llama_numa_init(params.numa);
-
-        console::log("\nLoading model... "); // followed by loading animation
+        console::log("\nStarting local server... ");
         console::spinner::start();
-        if (!local->load_model(params)) {
+        if (!backend->spawn_local_server(argc, argv)) {
             console::spinner::stop();
-            console::error("\nFailed to load the model\n");
+            console::error("\nFailed to start local server\n");
             return 1;
         }
         console::spinner::stop();
-        console::log("\n");
-
-        local->start_loop();
-        backend = std::move(local);
+        console::log("started on %s\n", backend->endpoint_url.c_str());
     }
 
     std::string modalities = "text";
@@ -492,9 +260,7 @@ int main(int argc, char ** argv) {
 
     console::log("\n");
     console::log("%s\n", LLAMA_ASCII_LOGO);
-    if (is_remote) {
-        console::log("server     : %s\n", params.endpoint.c_str());
-    }
+    console::log("server     : %s\n", backend->endpoint_url.c_str());
     console::log("build      : %s\n", backend->get_build_info().c_str());
     console::log("model      : %s\n", backend->get_model_name().c_str());
     console::log("modalities : %s\n", modalities.c_str());
@@ -568,12 +334,7 @@ int main(int argc, char ** argv) {
                     console::error("file does not exist or cannot be opened: '%s'\n", fname.c_str());
                     break;
                 }
-                if (is_remote) {
-                    pending_media_parts.push_back(media_part);
-                } else {
-                    // local backend: use the media marker
-                    cur_msg += mtmd_default_marker();
-                }
+                pending_media_parts.push_back(media_part);
                 console::log("Loaded media from '%s'\n", fname.c_str());
             }
             buffer = params.prompt;
@@ -587,8 +348,15 @@ int main(int argc, char ** argv) {
         console::set_display(DISPLAY_TYPE_RESET);
         console::log("\n");
 
+        // Check for interrupt
         if (should_stop()) {
             g_is_interrupted.store(false);
+            if (was_generating) {
+                // Interrupt during generation: cancel it, continue chatting
+                was_generating = false;
+                continue;
+            }
+            // Interrupt at prompt: exit
             break;
         }
 
@@ -620,10 +388,6 @@ int main(int argc, char ** argv) {
             messages.clear();
             add_system_prompt();
             pending_media_parts.clear();
-            if (!is_remote) {
-                auto * local = static_cast<cli_backend_local *>(backend.get());
-                local->input_files.clear();
-            }
             console::log("Chat history cleared.\n");
             continue;
         } else if (
@@ -635,11 +399,7 @@ int main(int argc, char ** argv) {
                 console::error("file does not exist or cannot be opened: '%s'\n", fname.c_str());
                 continue;
             }
-            if (is_remote) {
-                pending_media_parts.push_back(media_part);
-            } else {
-                cur_msg += mtmd_default_marker();
-            }
+            pending_media_parts.push_back(media_part);
             console::log("Loaded media from '%s'\n", fname.c_str());
             continue;
         } else if (string_starts_with(buffer, "/read ")) {
@@ -706,38 +466,35 @@ int main(int argc, char ** argv) {
 
         // generate response
         if (add_user_msg) {
-            if (is_remote) {
-                // for remote, build OAI content with media parts
-                json user_content = build_user_content(cur_msg, pending_media_parts);
-                if (pending_media_parts.empty()) {
-                    // simple text message
-                    messages.push_back({
-                        {"role",    "user"},
-                        {"content", cur_msg}
-                    });
-                } else {
-                    // multipart message
-                    messages.push_back({
-                        {"role",    "user"},
-                        {"content", user_content}
-                    });
-                }
-                pending_media_parts.clear();
-            } else {
-                // local backend: media markers are embedded in the text
+            // always use multipart content for consistency
+            json user_content = build_user_content(cur_msg, pending_media_parts);
+            if (pending_media_parts.empty()) {
+                // simple text message
                 messages.push_back({
                     {"role",    "user"},
                     {"content", cur_msg}
                 });
+            } else {
+                // multipart message
+                messages.push_back({
+                    {"role",    "user"},
+                    {"content", user_content}
+                });
             }
+            pending_media_parts.clear();
             cur_msg.clear();
         }
         result_timings timings;
+        was_generating = true;
         std::string assistant_content = backend->generate_completion(messages, params, params.verbose_prompt, timings);
-        messages.push_back({
-            {"role",    "assistant"},
-            {"content", assistant_content}
-        });
+        was_generating = false;
+        // Only add assistant message if we got content (not interrupted/error)
+        if (!assistant_content.empty() || !g_is_interrupted.load()) {
+            messages.push_back({
+                {"role",    "assistant"},
+                {"content", assistant_content}
+            });
+        }
         console::log("\n");
 
         if (params.show_timings) {
@@ -758,15 +515,6 @@ int main(int argc, char ** argv) {
 
     console::log("\nExiting...\n");
     backend->terminate();
-
-    if (!is_remote) {
-        // bump the log level to display timings
-        common_log_set_verbosity_thold(LOG_LEVEL_INFO);
-        auto * local = static_cast<cli_backend_local *>(backend.get());
-        common_memory_breakdown_print(local->get_llama_context());
-
-        llama_backend_free();
-    }
 
     return 0;
 }

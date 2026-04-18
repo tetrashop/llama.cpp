@@ -5863,6 +5863,190 @@ class PhiMoeModel(Phi3MiniModel):
                 raise ValueError(f"Unprocessed experts: {experts}")
 
 
+@ModelBase.register("Phi4FlashForCausalLM")
+class Phi4FlashModel(TextModel):
+    model_arch = gguf.MODEL_ARCH.PHI4FLASH
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.mb_per_layer = self.hparams.get('mb_per_layer', 2)
+        self.sliding_window = self.hparams.get('sliding_window', 512)
+
+    def set_gguf_parameters(self):
+        # 1. Let the base TextModel handle all standard transformer parameters 
+        # (n_embd, n_head, rms_eps, context_length, intermediate_size, etc.)
+        super().set_gguf_parameters()
+        
+        eps = self.hparams.get("rms_norm_eps", self.hparams.get("layer_norm_eps", 1e-5))
+        self.gguf_writer.add_float32("phi4flash.attention.layer_norm_rms_epsilon", eps)
+
+        # 2. Only explicitly add the custom Phi-4-Flash specific parameters
+        layer_types = []
+        for i in range(self.block_count):
+            is_mamba = (i % self.mb_per_layer == 0)
+            if i < self.block_count // 2:
+                layer_types.append(0 if is_mamba else 1)
+            elif i == self.block_count // 2:
+                layer_types.append(0)
+            elif i == self.block_count // 2 + 1:
+                layer_types.append(2)
+            else:
+                layer_types.append(3 if is_mamba else 4)
+
+        self.gguf_writer.add_array("phi4flash.layer_types", layer_types)
+        self.gguf_writer.add_uint32("phi4flash.mb_per_layer", self.mb_per_layer)
+        self.gguf_writer.add_uint32("phi4flash.sliding_window", self.sliding_window)
+        self.gguf_writer.add_uint32("phi4flash.pivot_layer", 17)
+        self.gguf_writer.add_uint32("phi4flash.ssm_cache_layer", 16)
+
+        # Mamba-1 intrinsic dimensions
+        self.gguf_writer.add_uint32("phi4flash.ssm_d_conv", 4)
+        self.gguf_writer.add_uint32("phi4flash.ssm_d_state", 16)
+        self.gguf_writer.add_uint32("phi4flash.ssm_d_inner", 5120)
+        self.gguf_writer.add_uint32("phi4flash.ssm_dt_rank", 160)
+        self.gguf_writer.add_uint32("phi4flash.ssm_expand", 2)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        import torch
+        
+        # 1. Skip standard layers - let super() handle MLPs, Embeddings, and Norms.
+        # The base class already natively maps and transposes these correctly!
+        if bid is None or not name.startswith("model.layers."):
+            yield from super().modify_tensors(data_torch, name, bid)
+            return
+
+        rest = name.split(f"model.layers.{bid}.")[-1]
+
+        # Ignore standard block norms and MLPs, let the base class map them to blk.{bid}.attn_norm / ffn_up etc.
+        if rest.startswith(("input_layernorm", "post_attention_layernorm", "mlp")):
+            yield from super().modify_tensors(data_torch, name, bid)
+            return
+
+        # Determine layer type
+        is_mamba = (bid % self.mb_per_layer == 0)
+        if bid < self.block_count // 2:
+            layer_type = 0 if is_mamba else 1
+        elif bid == self.block_count // 2:
+            layer_type = 0
+        elif bid == self.block_count // 2 + 1:
+            layer_type = 2
+        else:
+            layer_type = 3 if is_mamba else 4
+
+        # ==================================================
+        # MAMBA LAYERS (type 0)
+        # ==================================================
+        if layer_type == 0 and rest.startswith("attn."):
+            if rest == "attn.in_proj.weight":
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.SSM_IN, bid), data_torch)
+            elif rest == "attn.conv1d.weight":
+                tensor = data_torch.squeeze(1).contiguous()
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.SSM_CONV1D, bid), tensor)
+            elif rest == "attn.conv1d.bias":
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.SSM_CONV1D, bid, suffix=".bias"), data_torch)
+            elif rest == "attn.x_proj.weight":
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.SSM_X, bid), data_torch)
+            elif rest == "attn.dt_proj.weight":
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.SSM_DT, bid), data_torch)
+            elif rest == "attn.dt_proj.bias":
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.SSM_DT, bid, suffix=".bias"), data_torch)
+            elif rest == "attn.A_log":
+                A = -torch.exp(data_torch.float())
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.SSM_A, bid, suffix=""), A)
+            elif rest == "attn.D":
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.SSM_D, bid, suffix=""), data_torch)
+            elif rest == "attn.out_proj.weight":
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.SSM_OUT, bid), data_torch)
+            else:
+                yield from super().modify_tensors(data_torch, name, bid)
+            return
+
+        # ==================================================
+        # GMU LAYERS (type 3)
+        # ==================================================
+        elif layer_type == 3 and rest.startswith("attn."):
+            # We keep these as manual strings since GMU specific enums likely 
+            # don't exist in constants.py yet, but we use yield to maintain the pattern.
+            if rest == "attn.in_proj.weight":
+                yield (f"blk.{bid}.gmu_in.weight", data_torch)
+            elif rest == "attn.out_proj.weight":
+                yield (f"blk.{bid}.gmu_out.weight", data_torch)
+            else:
+                yield from super().modify_tensors(data_torch, name, bid)
+            return
+
+        # ==================================================
+        # ATTENTION LAYERS (types 1, 2, 4)
+        # ==================================================
+        elif layer_type in [1, 2, 4] and rest.startswith("attn."):
+            if rest == "attn.Wqkv.weight":
+                w = data_torch
+                head_dim   = 64
+                n_q_heads  = 40
+                n_kv_heads = 20
+                q_size = n_q_heads  * head_dim
+                k_size = n_kv_heads * head_dim
+
+                def reorder(block, n_heads):
+                    h = block.reshape(n_heads, head_dim, block.shape[-1])
+                    return torch.cat([h[0::2], h[1::2]], dim=0).reshape(n_heads * head_dim, block.shape[-1]).contiguous()
+
+                if w.shape[0] == q_size:
+                    result = reorder(w, n_q_heads)
+                else:
+                    q_block = w[:q_size]
+                    k_block = w[q_size : q_size + k_size]
+                    v_block = w[q_size + k_size:]
+                    result = torch.cat([
+                        reorder(q_block, n_q_heads),
+                        reorder(k_block, n_kv_heads),
+                        v_block,
+                    ], dim=0).contiguous()
+
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_QKV, bid), result)
+
+            elif rest == "attn.Wqkv.bias":
+                b = data_torch
+                head_dim   = 64
+                n_q_heads  = 40
+                n_kv_heads = 20
+                q_size = n_q_heads  * head_dim
+                k_size = n_kv_heads * head_dim
+
+                def reorder_bias(block, n_heads):
+                    h = block.reshape(n_heads, head_dim)
+                    return torch.cat([h[0::2], h[1::2]], dim=0).reshape(-1).contiguous()
+
+                if b.shape[0] == q_size:
+                    result = reorder_bias(b, n_q_heads)
+                else:
+                    result = torch.cat([
+                        reorder_bias(b[:q_size], n_q_heads),
+                        reorder_bias(b[q_size : q_size + k_size], n_kv_heads),
+                        b[q_size + k_size:],
+                    ], dim=0).contiguous()
+
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_QKV, bid, suffix=".bias"), result)
+
+            elif rest == "attn.out_proj.weight":
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_OUT, bid), data_torch)
+            elif rest == "attn.out_proj.bias":
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_OUT, bid, suffix=".bias"), data_torch)
+            elif rest.startswith("attn.inner_cross_attn."):
+                sub_name = rest.split("attn.inner_cross_attn.")[-1]
+                if sub_name == "subln.weight":
+                    yield (f"blk.{bid}.attn_subln.weight", data_torch)
+                elif sub_name.startswith("lambda_"):
+                    yield (f"blk.{bid}.attn_{sub_name}.weight", data_torch)
+                else:
+                    yield from super().modify_tensors(data_torch, name, bid)
+            else:
+                yield from super().modify_tensors(data_torch, name, bid)
+            return
+
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
 @ModelBase.register("PlamoForCausalLM")
 class PlamoModel(TextModel):
     model_arch = gguf.MODEL_ARCH.PLAMO

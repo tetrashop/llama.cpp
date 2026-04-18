@@ -407,6 +407,7 @@ class MODEL_ARCH(IntEnum):
     PHI2             = auto()
     PHI3             = auto()
     PHIMOE           = auto()
+    PHI4FLASH        = auto()
     PLAMO            = auto()
     PLAMO2           = auto()
     PLAMO3           = auto()
@@ -852,7 +853,13 @@ class MODEL_TENSOR(IntEnum):
     A_ENC_CONV_NORM        = auto() # SSM conv
     A_ENC_CONV_PW1         = auto()
     A_ENC_CONV_PW2         = auto()
-
+    GMU_IN                 = auto()
+    GMU_OUT                = auto()
+    ATTN_LAMBDA_Q1         = auto()
+    ATTN_LAMBDA_Q2         = auto()
+    ATTN_LAMBDA_K1         = auto()
+    ATTN_LAMBDA_K2         = auto()
+    ATTN_SUBLN             = auto()
 
 MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.MMPROJ:           "clip", # dummy arch for clip.cpp
@@ -892,6 +899,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.PHI2:             "phi2",
     MODEL_ARCH.PHI3:             "phi3",
     MODEL_ARCH.PHIMOE:           "phimoe",
+    MODEL_ARCH.PHI4FLASH:        "phi4flash",
     MODEL_ARCH.PLAMO:            "plamo",
     MODEL_ARCH.PLAMO2:           "plamo2",
     MODEL_ARCH.PLAMO3:           "plamo3",
@@ -1077,6 +1085,13 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.SSM_OUT:                   "blk.{bid}.ssm_out",
     MODEL_TENSOR.SSM_ALPHA:                 "blk.{bid}.ssm_alpha",            # qwen3.5
     MODEL_TENSOR.SSM_BETA_ALPHA:            "blk.{bid}.ssm_ba",
+    MODEL_TENSOR.GMU_IN:                    "blk.{bid}.gmu_in",
+    MODEL_TENSOR.GMU_OUT:                   "blk.{bid}.gmu_out",
+    MODEL_TENSOR.ATTN_LAMBDA_Q1:            "blk.{bid}.attn_lambda_q1",
+    MODEL_TENSOR.ATTN_LAMBDA_Q2:            "blk.{bid}.attn_lambda_q2",
+    MODEL_TENSOR.ATTN_LAMBDA_K1:            "blk.{bid}.attn_lambda_k1",
+    MODEL_TENSOR.ATTN_LAMBDA_K2:            "blk.{bid}.attn_lambda_k2",
+    MODEL_TENSOR.ATTN_SUBLN:                "blk.{bid}.attn_subln",
     MODEL_TENSOR.SSM_CONV1D_Q:              "blk.{bid}.ssm_conv1d_q",         # Kimi Linear
     MODEL_TENSOR.SSM_CONV1D_K:              "blk.{bid}.ssm_conv1d_k",         # Kimi Linear
     MODEL_TENSOR.SSM_CONV1D_V:              "blk.{bid}.ssm_conv1d_v",         # Kimi Linear
@@ -2167,6 +2182,32 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_GATE_EXP,
         MODEL_TENSOR.FFN_DOWN_EXP,
         MODEL_TENSOR.FFN_UP_EXP,
+    ],
+    MODEL_ARCH.PHI4FLASH: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.FFN_NORM,
+        MODEL_TENSOR.ATTN_QKV,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.FFN_UP,
+        MODEL_TENSOR.FFN_GATE,
+        MODEL_TENSOR.FFN_DOWN,
+        MODEL_TENSOR.SSM_IN,
+        MODEL_TENSOR.SSM_CONV1D,
+        MODEL_TENSOR.SSM_X,
+        MODEL_TENSOR.SSM_DT,
+        MODEL_TENSOR.SSM_A,
+        MODEL_TENSOR.SSM_D,
+        MODEL_TENSOR.SSM_OUT,
+        MODEL_TENSOR.GMU_IN,
+        MODEL_TENSOR.GMU_OUT,
+        MODEL_TENSOR.ATTN_LAMBDA_Q1,
+        MODEL_TENSOR.ATTN_LAMBDA_Q2,
+        MODEL_TENSOR.ATTN_LAMBDA_K1,
+        MODEL_TENSOR.ATTN_LAMBDA_K2,
+        MODEL_TENSOR.ATTN_SUBLN,
     ],
     MODEL_ARCH.CODESHELL: [
         MODEL_TENSOR.TOKEN_EMBD,

@@ -25,9 +25,11 @@
 
 // represents raw image data, layout is RGBRGBRGB...
 // length of data must be nx * ny * 3
+// for sequence of images (i.e. video): data is nt sequential RGB frames, each nx * ny * 3 bytes
 struct mtmd_bitmap {
     uint32_t nx;
     uint32_t ny;
+    uint32_t nt = 1; // 1 for single images, >= 2 (even) for sequence
     std::vector<unsigned char> data;
     std::string id; // optional user-defined id, for ex: can be set to image hash, useful for KV cache tracking
     bool is_audio = false; // true if the bitmap is audio
@@ -37,8 +39,8 @@ struct mtmd_image_tokens {
     uint32_t nx; // number of tokens in x direction
     uint32_t ny; // number of tokens in y direction
     bool use_mrope_pos = false; // use M-RoPE position counting (the whole image is 1 temporal position)
-    uint32_t n_tokens() const { return nx * ny; }
     clip_image_f32_batch batch_f32; // preprocessed image patches
+    uint32_t n_tokens() const { return nx * ny; } // TODO [QWEN_VIDEO]: we don't count nt here to be compatible with Qwen-VL, but other models in the future might have different logic
     std::string id; // optional user-defined ID, useful for KV cache tracking
 
     mtmd_image_tokens clone() {
@@ -872,6 +874,73 @@ struct mtmd_tokenizer {
         return 0;
     }
 
+    int32_t add_seq_image(const mtmd_bitmap * bitmap) {
+        GGML_ASSERT(ctx->ctx_v);
+        GGML_ASSERT(bitmap->nt > 1);
+        // TODO [QWEN_VIDEO]: we only support even frames (Qwen-VL style) for now
+        GGML_ASSERT(bitmap->nt % 2 == 0);
+        bool support_seq = clip_model_supports_seq_input(ctx->ctx_v);
+        if (!support_seq) {
+            LOG_ERR("%s: error: model does not support sequential image input (usually requires Qwen-VL style models)\n", __func__);
+            return 2;
+        }
+
+        const uint32_t n_frames = bitmap->nt;
+        const size_t   frame_bytes = (size_t)bitmap->nx * bitmap->ny * 3;
+
+        // preprocess each frame individually
+        clip_image_f32_batch all_frames;
+        all_frames.is_seq = true;
+        all_frames.grid_x = 0; // currently, we don't support tiling for video input
+        all_frames.grid_y = 0; // currently, we don't support tiling for video input
+
+        for (uint32_t f = 0; f < n_frames; f++) {
+            clip_image_u8_ptr img_u8(clip_image_u8_init());
+            img_u8->nx = bitmap->nx;
+            img_u8->ny = bitmap->ny;
+            img_u8->buf.resize(frame_bytes);
+            std::memcpy(img_u8->buf.data(), bitmap->data.data() + f * frame_bytes, frame_bytes);
+
+            clip_image_f32_batch frame_batch;
+            bool ok = ctx->image_preproc->preprocess(*img_u8, frame_batch);
+            if (!ok) {
+                LOG_ERR("Unable to preprocess image\n");
+                return 2;
+            }
+            GGML_ASSERT(frame_batch.entries.size() == 1);
+            all_frames.entries.push_back(std::move(frame_batch.entries[0]));
+        }
+
+        mtmd_image_tokens_ptr image_tokens(new mtmd_image_tokens);
+        if (mtmd_decode_use_mrope(ctx)) {
+            // for Qwen2VL, we need this information for M-RoPE decoding positions
+            image_tokens->nx = clip_n_output_tokens_x(ctx->ctx_v, all_frames.entries[0].get());
+            image_tokens->ny = clip_n_output_tokens_y(ctx->ctx_v, all_frames.entries[0].get());
+            image_tokens->use_mrope_pos = true;
+        } else {
+            GGML_ASSERT(false && "not supported");
+        }
+        image_tokens->batch_f32 = std::move(all_frames);
+        image_tokens->id = bitmap->id; // optional
+
+        LOG_DBG("seq_image: nt=%u, nx=%u, ny=%u, n_tokens=%u\n",
+                bitmap->nt, image_tokens->nx, image_tokens->ny, image_tokens->n_tokens());
+
+        mtmd_input_chunk chunk{
+            MTMD_INPUT_CHUNK_TYPE_IMAGE,
+            {}, // text tokens
+            std::move(image_tokens),
+            nullptr, // audio tokens
+        };
+        cur.entries.emplace_back(std::move(chunk));
+
+        if (!ctx->img_end.empty()) {
+            add_text(ctx->img_end, true);
+        }
+
+        return 0;
+    }
+
     std::vector<mtmd_input_chunk> split_batch_to_chunk(clip_image_f32_batch && batch_f32, const std::string & id) {
         std::vector<mtmd_input_chunk> chunks;
 
@@ -990,6 +1059,7 @@ int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) 
         || clip_is_glm(ctx_clip)
         || proj_type == PROJECTOR_TYPE_INTERNVL) {
         // TODO @ngxson : llava does not support batched encoding ; this should be fixed inside clip_image_batch_encode()
+        // video: each entry is one frame pair, encoded with per-frame attention
         const auto & entries = image_tokens->batch_f32.entries;
         for (size_t i = 0; i < entries.size(); i++) {
             int n_tokens_per_image = clip_n_output_tokens(ctx_clip, entries[i].get());
@@ -1072,9 +1142,45 @@ mtmd_bitmap * mtmd_bitmap_init(uint32_t nx,
     mtmd_bitmap * bitmap = new mtmd_bitmap;
     bitmap->nx = nx;
     bitmap->ny = ny;
+    bitmap->nt = 1;
     size_t data_size = (size_t)nx * ny * 3;
     bitmap->data.resize(data_size);
     std::memcpy(bitmap->data.data(), data, data_size);
+    return bitmap;
+}
+
+mtmd_bitmap * mtmd_bitmap_init_from_seq(uint32_t nx,
+                                        uint32_t ny,
+                                        uint32_t nt,
+                                        const unsigned char * data) {
+    if (nt == 0) {
+        LOG_ERR("%s: error: nt must be greater than 0 for sequence input\n", __func__);
+        return nullptr;
+    }
+    if (nt == 1) {
+        // if nt == 1, it's not really a sequence, we can treat it as a single image
+        return mtmd_bitmap_init(nx, ny, data);
+    }
+    // TODO [QWEN_VIDEO]: we only support Qwen-VL style for now, which requires even number of frames
+    // therefore, we duplicate the last frame if nt is odd, to avoid issues in video preprocessing
+    bool is_odd = (nt % 2 == 1);
+    if (is_odd) {
+        nt += 1;
+    }
+    size_t frame_size = (size_t)nx * ny * 3;
+    mtmd_bitmap * bitmap = new mtmd_bitmap;
+    bitmap->nx = nx;
+    bitmap->ny = ny;
+    bitmap->nt = nt;
+    size_t data_size = frame_size * nt;
+    bitmap->data.resize(data_size);
+    std::memcpy(bitmap->data.data(), data, data_size);
+    if (is_odd) {
+        // duplicate the last frame
+        std::memcpy(bitmap->data.data() + (nt - 1) * frame_size,
+                    data + (nt - 2) * frame_size,
+                    frame_size);
+    }
     return bitmap;
 }
 
@@ -1083,6 +1189,7 @@ mtmd_bitmap * mtmd_bitmap_init_from_audio(size_t n_samples,
     mtmd_bitmap * bitmap = new mtmd_bitmap;
     bitmap->nx = n_samples;
     bitmap->ny = 1;
+    bitmap->nt = 1;
     bitmap->is_audio = true;
     size_t data_size = n_samples * sizeof(float);
     bitmap->data.resize(data_size);
@@ -1098,6 +1205,10 @@ uint32_t mtmd_bitmap_get_ny(const mtmd_bitmap * bitmap) {
     return bitmap->ny;
 }
 
+uint32_t mtmd_bitmap_get_nt(const mtmd_bitmap * bitmap) {
+    return bitmap->nt;
+}
+
 const unsigned char * mtmd_bitmap_get_data(const mtmd_bitmap * bitmap) {
     return bitmap->data.data();
 }
@@ -1108,6 +1219,10 @@ size_t mtmd_bitmap_get_n_bytes(const mtmd_bitmap * bitmap) {
 
 bool mtmd_bitmap_is_audio(const mtmd_bitmap * bitmap) {
     return bitmap->is_audio;
+}
+
+bool mtmd_bitmap_is_seq(const mtmd_bitmap * bitmap) {
+    return bitmap->nt >= 2;
 }
 
 const char * mtmd_bitmap_get_id(const mtmd_bitmap * bitmap) {
@@ -1263,8 +1378,8 @@ const char * mtmd_image_tokens_get_id(const mtmd_image_tokens * image_tokens) {
 
 llama_pos mtmd_image_tokens_get_n_pos(const mtmd_image_tokens * image_tokens) {
     if (image_tokens->use_mrope_pos) {
-        // for M-RoPE, temporal dimension = max(t,h,w)
-        // t is omitted as we don't support video input
+        // for M-RoPE, n_pos = max(t, h, w)
+        // t is omitted as we don't support batching
         return std::max(image_tokens->nx, image_tokens->ny);
     }
     return image_tokens->n_tokens();

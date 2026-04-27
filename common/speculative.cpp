@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstring>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <cinttypes>
 
@@ -319,6 +320,9 @@ struct common_speculative_state_draft : public common_speculative_state {
             const auto * vocab_tgt = llama_model_get_vocab(model_tgt);
 
             int32_t n_chars = llama_detokenize(vocab_tgt, &id_last, 1, nullptr, 0, false, false);
+            if (n_chars == std::numeric_limits<int32_t>::min()) {
+                throw std::runtime_error("Detokenization failed: some supplied token is invalid");
+            }
             GGML_ASSERT(n_chars < 0 && "failed to detokenize id_last");
 
             text.resize(-n_chars);

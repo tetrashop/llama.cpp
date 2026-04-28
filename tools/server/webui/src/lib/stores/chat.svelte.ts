@@ -18,12 +18,8 @@ import { conversationsStore } from '$lib/stores/conversations.svelte';
 import { config } from '$lib/stores/settings.svelte';
 import { agenticStore } from '$lib/stores/agentic.svelte';
 import { mcpStore } from '$lib/stores/mcp.svelte';
-import { contextSize, isRouterMode } from '$lib/stores/server.svelte';
-import {
-	selectedModelName,
-	modelsStore,
-	selectedModelContextSize
-} from '$lib/stores/models.svelte';
+import { isRouterMode } from '$lib/stores/server.svelte';
+import { selectedModelName, modelsStore, getContextSize } from '$lib/stores/models.svelte';
 import {
 	normalizeModelName,
 	filterByLeafNodeId,
@@ -630,16 +626,12 @@ class ChatStore {
 				conversationsStore.updateMessageAtIndex(idx, { timings: intermediateTimings });
 			},
 			onTimings: (timings?: ChatMessageTimings, promptProgress?: ChatMessagePromptProgress) => {
-				const tokensPerSecond =
-					timings?.predicted_ms && timings?.predicted_n
-						? (timings.predicted_n / timings.predicted_ms) * 1000
-						: 0;
 				this.updateProcessingStateFromTimings(
 					{
 						prompt_n: timings?.prompt_n || 0,
 						prompt_ms: timings?.prompt_ms,
 						predicted_n: timings?.predicted_n || 0,
-						predicted_per_second: tokensPerSecond,
+						predicted_ms: timings?.predicted_ms,
 						cache_n: timings?.cache_n || 0,
 						prompt_progress: promptProgress
 					},
@@ -867,10 +859,7 @@ class ChatStore {
 						prompt_ms: lastKnownState.promptMs,
 						predicted_n: lastKnownState.tokensDecoded || 0,
 						cache_n: lastKnownState.cacheTokens || 0,
-						predicted_ms:
-							lastKnownState.tokensPerSecond && lastKnownState.tokensDecoded
-								? (lastKnownState.tokensDecoded / lastKnownState.tokensPerSecond) * 1000
-								: undefined
+						predicted_ms: lastKnownState.predictedMs
 					};
 				}
 				await DatabaseService.updateMessage(lastMessage.id, updateData);
@@ -1155,16 +1144,12 @@ class ChatStore {
 						});
 					},
 					onTimings: (timings?: ChatMessageTimings, promptProgress?: ChatMessagePromptProgress) => {
-						const tokensPerSecond =
-							timings?.predicted_ms && timings?.predicted_n
-								? (timings.predicted_n / timings.predicted_ms) * 1000
-								: 0;
 						this.updateProcessingStateFromTimings(
 							{
 								prompt_n: timings?.prompt_n || 0,
 								prompt_ms: timings?.prompt_ms,
 								predicted_n: timings?.predicted_n || 0,
-								predicted_per_second: tokensPerSecond,
+								predicted_ms: timings?.predicted_ms || 0,
 								cache_n: timings?.cache_n || 0,
 								prompt_progress: promptProgress
 							},
@@ -1450,21 +1435,7 @@ class ChatStore {
 		if (activeState && typeof activeState.contextTotal === 'number' && activeState.contextTotal > 0)
 			return activeState.contextTotal;
 
-		if (isRouterMode()) {
-			const modelContextSize = selectedModelContextSize();
-
-			if (typeof modelContextSize === 'number' && modelContextSize > 0) {
-				return modelContextSize;
-			}
-		} else {
-			const propsContextSize = contextSize();
-
-			if (typeof propsContextSize === 'number' && propsContextSize > 0) {
-				return propsContextSize;
-			}
-		}
-
-		return null;
+		return getContextSize();
 	}
 
 	updateProcessingStateFromTimings(
@@ -1472,7 +1443,7 @@ class ChatStore {
 			prompt_n: number;
 			prompt_ms?: number;
 			predicted_n: number;
-			predicted_per_second: number;
+			predicted_ms?: number;
 			cache_n: number;
 			prompt_progress?: ChatMessagePromptProgress;
 		},
@@ -1491,16 +1462,21 @@ class ChatStore {
 		}
 	}
 
-	private parseTimingData(timingData: Record<string, unknown>): ApiProcessingState | null {
+	parseTimingData(
+		timingData: Record<string, unknown>,
+		contextSize: number | null = null
+	): ApiProcessingState {
 		const promptTokens = (timingData.prompt_n as number) || 0,
 			promptMs = (timingData.prompt_ms as number) || undefined,
 			predictedTokens = (timingData.predicted_n as number) || 0,
-			tokensPerSecond = (timingData.predicted_per_second as number) || 0,
+			predictedMs = (timingData.predicted_ms as number) || undefined,
 			cacheTokens = (timingData.cache_n as number) || 0;
+		const tokensPerSecond =
+			predictedMs && predictedTokens ? (predictedTokens / predictedMs) * 1000 : 0;
 		const promptProgress = timingData.prompt_progress as
 			| { total: number; cache: number; processed: number; time_ms: number }
 			| undefined;
-		const contextTotal = this.getContextTotal();
+		const contextTotal = contextSize ?? this.getContextTotal();
 		const currentConfig = config();
 		const outputTokensMax = currentConfig.max_tokens || -1;
 		const contextUsed = promptTokens + cacheTokens + predictedTokens,
@@ -1521,6 +1497,7 @@ class ChatStore {
 			outputTokensMax,
 			hasNextToken: predictedTokens > 0,
 			tokensPerSecond,
+			predictedMs,
 			temperature: currentConfig.temperature ?? 0.8,
 			topP: currentConfig.top_p ?? 0.95,
 			speculative: false,
@@ -1540,10 +1517,7 @@ class ChatStore {
 					prompt_n: message.timings.prompt_n || 0,
 					prompt_ms: message.timings.prompt_ms,
 					predicted_n: message.timings.predicted_n || 0,
-					predicted_per_second:
-						message.timings.predicted_n && message.timings.predicted_ms
-							? (message.timings.predicted_n / message.timings.predicted_ms) * 1000
-							: 0,
+					predicted_ms: message.timings.predicted_ms,
 					cache_n: message.timings.cache_n || 0
 				});
 				if (restoredState) {

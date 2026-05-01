@@ -4025,14 +4025,14 @@ class GGMLQuantizationType(IntEnum):
     MXFP4 = 39
     NVFP4 = 40
     Q1_0 = 41
-    Q3_PT = 41
-    Q3_KPT = 42
-    Q4_DPT = 43
-    Q2_DPT = 44
-    Q2_KPT = 45
-    IQ2_TQ = 46
-    IQ3_TQ = 47
-    IQ1_BN = 48
+    Q3_PT = 42
+    Q3_KPT = 43
+    Q4_DPT = 44
+    Q2_DPT = 45
+    Q2_KPT = 46
+    IQ2_TQ = 47
+    IQ3_TQ = 48
+    IQ1_BN = 49
 
 
 class ExpertGatingFuncType(IntEnum):

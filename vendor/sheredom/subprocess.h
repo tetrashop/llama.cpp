@@ -504,6 +504,7 @@ int subprocess_create_ex(const char *const commandLine[], int options,
   const unsigned long startFUseStdHandles = 0x00000100;
   const unsigned long handleFlagInherit = 0x00000001;
   const unsigned long createNoWindow = 0x08000000;
+  const unsigned long createNewProcessGroup = 0x00000200;
   struct subprocess_subprocess_information_s processInfo;
   struct subprocess_security_attributes_s saAttr = {sizeof(saAttr),
                                                     SUBPROCESS_NULL, 1};
@@ -535,7 +536,7 @@ int subprocess_create_ex(const char *const commandLine[], int options,
   }
 
   if (subprocess_option_new_session == (options & subprocess_option_new_session)) {
-    flags |= CREATE_NEW_PROCESS_GROUP;
+    flags |= createNewProcessGroup;
   }
 
   if (subprocess_option_inherit_environment !=

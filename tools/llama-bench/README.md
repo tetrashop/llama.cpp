@@ -56,7 +56,9 @@ test parameters:
   -nkvo, --no-kv-offload <0|1>              (default: 0)
   -fa, --flash-attn <0|1>                   (default: 0)
   -dev, --device <dev0/dev1/...>            (default: auto)
-  -mmp, --mmap <0|1>                        (default: 1)
+  -mmp, --mmap <0|1>                        (DEPRECATED)
+  -dio, --direct-io <0|1>                   (DEPRECATED)
+  -lm, --load-mode <none|mlock|mmap|dio>    (default: mmap)
   -embd, --embeddings <0|1>                 (default: 0)
   -ts, --tensor-split <ts0/ts1/..>          (default: 0)
   -ot --override-tensors <tensor name pattern>=<buffer type>;...

@@ -40,11 +40,6 @@ struct llama_hparams {
     bool use_par_res;
     bool swin_norm;
 
-    // FFN gated activation flavor (used by ModernBert/derivatives that may use
-    // SwiGLU instead of the default GeGLU). The graph for those archs reads
-    // this to pick LLM_FFN_SWIGLU vs LLM_FFN_GEGLU.
-    bool ffn_act_swiglu = false;
-
     uint32_t n_ctx_train; // context size the model was trained on
     uint32_t n_embd;
     uint32_t n_layer;
@@ -227,6 +222,11 @@ struct llama_hparams {
     enum llama_rope_type         rope_type               = LLAMA_ROPE_TYPE_NONE;
     enum llama_rope_scaling_type rope_scaling_type_train = LLAMA_ROPE_SCALING_TYPE_NONE;
 
+
+    // FFN gated activation flavor (used by ModernBert/derivatives that may use
+    // SwiGLU instead of the default GeGLU). The graph for those archs reads
+    // this to pick LLM_FFN_SWIGLU vs LLM_FFN_GEGLU.
+    bool ffn_act_swiglu = false;
 
     // Step35: optional per-layer clamps for (Swi)GLU
     std::array<float, LLAMA_MAX_LAYERS> swiglu_clamp_exp; // clamping for expert FFN

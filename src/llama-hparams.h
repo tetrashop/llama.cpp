@@ -23,6 +23,17 @@ enum llama_swa_type {
     LLAMA_SWA_TYPE_SYMMETRIC = 3,
 };
 
+enum llm_ffn_op_type {
+    LLM_FFN_SILU,
+    LLM_FFN_GELU,
+    LLM_FFN_RELU,
+    LLM_FFN_RELU_SQR,
+    LLM_FFN_SWIGLU,
+    LLM_FFN_GEGLU,
+    LLM_FFN_REGLU,
+    LLM_FFN_SWIGLU_OAI_MOE,
+};
+
 struct llama_hparams_posnet {
     uint32_t n_embd;
     uint32_t n_layer;
@@ -226,7 +237,7 @@ struct llama_hparams {
     // FFN gated activation flavor (used by ModernBert/derivatives that may use
     // SwiGLU instead of the default GeGLU). The graph for those archs reads
     // this to pick LLM_FFN_SWIGLU vs LLM_FFN_GEGLU.
-    bool ffn_act_swiglu = false;
+    enum llm_ffn_op_type llm_ffn_op = LLM_FFN_GEGLU;
 
     // Step35: optional per-layer clamps for (Swi)GLU
     std::array<float, LLAMA_MAX_LAYERS> swiglu_clamp_exp; // clamping for expert FFN

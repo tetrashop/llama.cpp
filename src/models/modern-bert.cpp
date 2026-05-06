@@ -18,7 +18,9 @@ void llama_model_modern_bert::load_arch_hparams(llama_model_loader & ml) {
     // SiLU/SwiGLU in the FFN instead of the default GELU/GeGLU.
     std::string hidden_act = "gelu";
     ml.get_key(LLM_KV_HIDDEN_ACT, hidden_act, false);
-    hparams.ffn_act_swiglu = (hidden_act == "silu" || hidden_act == "swish");
+    if (hidden_act == "silu" || hidden_act == "swish") {
+        hparams.llm_ffn_op = LLM_FFN_SWIGLU;
+    }
 
     switch (hparams.n_layer) {
         case 12:
@@ -150,7 +152,7 @@ llama_model_modern_bert::graph::graph(const llama_model & model, const llm_graph
                 NULL,                      NULL, NULL,
                 model.layers[il].ffn_down, NULL, NULL,
                 NULL,
-                hparams.ffn_act_swiglu ? LLM_FFN_SWIGLU : LLM_FFN_GEGLU,
+                hparams.llm_ffn_op,
                 LLM_FFN_SEQ, il);
 
         // attentions bypass the intermediate layer

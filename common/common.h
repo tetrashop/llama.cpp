@@ -307,9 +307,12 @@ struct common_params_speculative_draft {
 
     common_params_model mparams;
 
-    llama_model * model = nullptr; // a llama_model that can be shared by multiple speculative contexts
+    llama_model * model     = nullptr; // a llama_model that can be shared by multiple speculative contexts
+    llama_model * model_tgt = nullptr; // the target model
 
     llama_context_params cparams; // these are the parameters for the draft llama_context
+
+    bool    eagle3       = false; // use EAGLE3 speculative decoding
 
     int32_t n_ctx        = 0;  // draft context size
     int32_t n_gpu_layers = -1; // number of layers to store in VRAM for the draft model (-1 - use default)

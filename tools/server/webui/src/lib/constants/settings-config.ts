@@ -61,7 +61,8 @@ export const SETTING_CONFIG_DEFAULT: Record<string, string | number | boolean | 
 	preEncodeConversation: false,
 	// experimental features
 	pyInterpreterEnabled: false,
-	enableContinueGeneration: false
+	enableContinueGeneration: false,
+	maxImageMPixels: 4.194304
 };
 
 export const SETTING_CONFIG_INFO: Record<string, string> = {
@@ -153,7 +154,9 @@ export const SETTING_CONFIG_INFO: Record<string, string> = {
 	preEncodeConversation:
 		'After each response, re-submit the conversation to pre-fill the server KV cache. Makes the next turn faster since the prompt is already encoded while you read the response.',
 	enableContinueGeneration:
-		'Enable "Continue" button for assistant messages. Currently works only with non-reasoning models.'
+		'Enable "Continue" button for assistant messages. Currently works only with non-reasoning models.',
+	maxImageMPixels:
+		'Maximum megapixels for image attachments. Images larger than this will be resized down before being sent to the server. Set to 0 to disable resizing.'
 };
 
 export const SETTINGS_COLOR_MODES_CONFIG = [

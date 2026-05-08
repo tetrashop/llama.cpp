@@ -62,7 +62,7 @@ export const SETTING_CONFIG_DEFAULT: Record<string, string | number | boolean | 
 	// experimental features
 	pyInterpreterEnabled: false,
 	enableContinueGeneration: false,
-	maxImageMPixels: 4.194304
+	maxImageMPixels: 0
 };
 
 export const SETTING_CONFIG_INFO: Record<string, string> = {

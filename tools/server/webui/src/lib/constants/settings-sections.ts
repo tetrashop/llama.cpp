@@ -100,8 +100,9 @@ export const SETTINGS_CHAT_SECTIONS: SettingsSection[] = [
 				key: SETTINGS_KEYS.MAX_IMAGE_RESOLUTION,
 				label: 'Maximum image resolution (megapixels)',
 				type: SettingsFieldType.INPUT,
-				helpText: 'Images larger than this will be resized before sending to server. Set to 0 to disable.'
-			},
+				helpText:
+					'Images larger than this will be resized before sending to server. Set to 0 to disable.'
+			}
 		]
 	},
 	{

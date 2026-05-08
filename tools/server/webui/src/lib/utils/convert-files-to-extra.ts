@@ -1,7 +1,6 @@
 import { convertPDFToImage, convertPDFToText } from './pdf-processing';
 import { isSvgMimeType, svgBase64UrlToPngDataURL } from './svg-to-png';
 import { isWebpMimeType, webpBase64UrlToPngDataURL } from './webp-to-png';
-import { capPngDataURLSize } from './cap-png-size';
 import { FileTypeCategory, AttachmentType, SpecialFileType } from '$lib/enums';
 import { config, settingsStore } from '$lib/stores/settings.svelte';
 import { modelsStore } from '$lib/stores/models.svelte';
@@ -65,10 +64,6 @@ export async function parseFilesToMessageExtras(
 					} catch (error) {
 						console.error('Failed to convert WebP to PNG for database storage:', error);
 					}
-				}
-				const maxImageResolution = settingsStore.getConfig('maxImageMPixels');
-				if(maxImageResolution > 1/1_000_000) {
-					base64Url = await capPngDataURLSize(base64Url, maxImageResolution);
 				}
 
 				extras.push({

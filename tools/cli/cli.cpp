@@ -2,12 +2,11 @@
 #include "common.h"
 #include "arg.h"
 #include "console.h"
-#include "fit.h"
-// #include "log.h"
+#include "log.h"
 
-#include "server-common.h"
-#include "server-context.h"
-#include "server-task.h"
+#include <nlohmann/json.hpp>
+
+#include "cli-backend.h"
 
 #include <array>
 #include <atomic>
@@ -35,7 +34,7 @@ const char * LLAMA_ASCII_LOGO = R"(
                                     ▀▀    ▀▀
 )";
 
-static std::atomic<bool> g_is_interrupted = false;
+std::atomic<bool> g_is_interrupted = false;
 static bool should_stop() {
     return g_is_interrupted.load();
 }
@@ -52,176 +51,6 @@ static void signal_handler(int) {
     g_is_interrupted.store(true);
 }
 #endif
-
-struct cli_context {
-    server_context ctx_server;
-    json messages = json::array();
-    std::vector<raw_buffer> input_files;
-    task_params defaults;
-    bool verbose_prompt;
-
-    // thread for showing "loading" animation
-    std::atomic<bool> loading_show;
-
-    cli_context(const common_params & params) {
-        defaults.sampling    = params.sampling;
-        defaults.speculative = params.speculative;
-        defaults.n_keep      = params.n_keep;
-        defaults.n_predict   = params.n_predict;
-        defaults.antiprompt  = params.antiprompt;
-
-        defaults.stream = true; // make sure we always use streaming mode
-        defaults.timings_per_token = true; // in order to get timings even when we cancel mid-way
-        // defaults.return_progress = true; // TODO: show progress
-
-        verbose_prompt = params.verbose_prompt;
-    }
-
-    std::string generate_completion(result_timings & out_timings) {
-        server_response_reader rd = ctx_server.get_response_reader();
-        auto chat_params = format_chat();
-        {
-            // TODO: reduce some copies here in the future
-            server_task task = server_task(SERVER_TASK_TYPE_COMPLETION);
-            task.id         = rd.get_new_id();
-            task.index      = 0;
-            task.params     = defaults;           // copy
-            task.cli_prompt = chat_params.prompt; // copy
-            task.cli_files  = input_files;        // copy
-            task.cli        = true;
-
-            // chat template settings
-            task.params.chat_parser_params = common_chat_parser_params(chat_params);
-            task.params.chat_parser_params.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
-            if (!chat_params.parser.empty()) {
-                task.params.chat_parser_params.parser.load(chat_params.parser);
-            }
-
-            // reasoning budget sampler
-            if (!chat_params.thinking_end_tag.empty()) {
-                const llama_vocab * vocab = llama_model_get_vocab(
-                    llama_get_model(ctx_server.get_llama_context()));
-
-                task.params.sampling.reasoning_budget_tokens = defaults.sampling.reasoning_budget_tokens;
-                task.params.sampling.generation_prompt = chat_params.generation_prompt;
-
-                if (!chat_params.thinking_start_tag.empty()) {
-                    task.params.sampling.reasoning_budget_start =
-                        common_tokenize(vocab, chat_params.thinking_start_tag, false, true);
-                }
-                task.params.sampling.reasoning_budget_end =
-                    common_tokenize(vocab, chat_params.thinking_end_tag, false, true);
-                task.params.sampling.reasoning_budget_forced =
-                    common_tokenize(vocab, defaults.sampling.reasoning_budget_message + chat_params.thinking_end_tag, false, true);
-            }
-
-            rd.post_task({std::move(task)});
-        }
-
-        if (verbose_prompt) {
-            console::set_display(DISPLAY_TYPE_PROMPT);
-            console::log("%s\n\n", chat_params.prompt.c_str());
-            console::set_display(DISPLAY_TYPE_RESET);
-        }
-
-        // wait for first result
-        console::spinner::start();
-        server_task_result_ptr result = rd.next(should_stop);
-
-        console::spinner::stop();
-        std::string curr_content;
-        bool is_thinking = false;
-
-        while (result) {
-            if (should_stop()) {
-                break;
-            }
-            if (result->is_error()) {
-                json err_data = result->to_json();
-                if (err_data.contains("message")) {
-                    console::error("Error: %s\n", err_data["message"].get<std::string>().c_str());
-                } else {
-                    console::error("Error: %s\n", err_data.dump().c_str());
-                }
-                return curr_content;
-            }
-            auto res_partial = dynamic_cast<server_task_result_cmpl_partial *>(result.get());
-            if (res_partial) {
-                out_timings = std::move(res_partial->timings);
-                for (const auto & diff : res_partial->oaicompat_msg_diffs) {
-                    if (!diff.content_delta.empty()) {
-                        if (is_thinking) {
-                            console::log("\n[End thinking]\n\n");
-                            console::set_display(DISPLAY_TYPE_RESET);
-                            is_thinking = false;
-                        }
-                        curr_content += diff.content_delta;
-                        console::log("%s", diff.content_delta.c_str());
-                        console::flush();
-                    }
-                    if (!diff.reasoning_content_delta.empty()) {
-                        console::set_display(DISPLAY_TYPE_REASONING);
-                        if (!is_thinking) {
-                            console::log("[Start thinking]\n");
-                        }
-                        is_thinking = true;
-                        console::log("%s", diff.reasoning_content_delta.c_str());
-                        console::flush();
-                    }
-                }
-            }
-            auto res_final = dynamic_cast<server_task_result_cmpl_final *>(result.get());
-            if (res_final) {
-                out_timings = std::move(res_final->timings);
-                break;
-            }
-            result = rd.next(should_stop);
-        }
-        g_is_interrupted.store(false);
-        // server_response_reader automatically cancels pending tasks upon destruction
-        return curr_content;
-    }
-
-    // TODO: support remote files in the future (http, https, etc)
-    std::string load_input_file(const std::string & fname, bool is_media) {
-        std::ifstream file(fname, std::ios::binary);
-        if (!file) {
-            return "";
-        }
-        if (is_media) {
-            raw_buffer buf;
-            buf.assign((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-            input_files.push_back(std::move(buf));
-            return get_media_marker();
-        } else {
-            std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-            return content;
-        }
-    }
-
-    common_chat_params format_chat() {
-        auto meta = ctx_server.get_meta();
-        auto & chat_params = meta.chat_params;
-
-        auto caps = common_chat_templates_get_caps(chat_params.tmpls.get());
-
-        common_chat_templates_inputs inputs;
-        inputs.messages              = common_chat_msgs_parse_oaicompat(messages);
-        inputs.tools                 = {}; // TODO
-        inputs.tool_choice           = COMMON_CHAT_TOOL_CHOICE_NONE;
-        inputs.json_schema           = ""; // TODO
-        inputs.grammar               = ""; // TODO
-        inputs.use_jinja             = chat_params.use_jinja;
-        inputs.parallel_tool_calls   = caps["supports_parallel_tool_calls"];
-        inputs.add_generation_prompt = true;
-        inputs.reasoning_format      = COMMON_REASONING_FORMAT_DEEPSEEK;
-        inputs.force_pure_content    = chat_params.force_pure_content;
-        inputs.enable_thinking       = chat_params.enable_thinking ? common_chat_templates_support_enable_thinking(chat_params.tmpls.get()) : false;
-
-        // Apply chat template to the list of messages
-        return common_chat_templates_apply(chat_params.tmpls.get(), inputs);
-    }
-};
 
 // TODO?: Make this reusable, enums, docs
 static const std::array<std::string_view, 7> cmds = {
@@ -359,12 +188,6 @@ int main(int argc, char ** argv) {
         console::error("please use llama-completion instead\n");
     }
 
-    // struct that contains llama context and inference
-    cli_context ctx_cli(params);
-
-    llama_backend_init();
-    llama_numa_init(params.numa);
-
     // TODO: avoid using atexit() here by making `console` a singleton
     console::init(params.simple_io, params.use_color);
     atexit([]() { console::cleanup(); });
@@ -386,33 +209,48 @@ int main(int argc, char ** argv) {
     SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
 #endif
 
-    console::log("\nLoading model... "); // followed by loading animation
-    console::spinner::start();
-    if (!ctx_cli.ctx_server.load_model(params)) {
+    // shared state between backend and the interactive loop
+    json messages = json::array();
+    std::vector<json> pending_media_parts;
+    bool was_generating = false;
+
+    std::unique_ptr<cli_backend> backend = std::make_unique<cli_backend>();
+
+    // Connect to server - either external or spawn local
+    if (!params.endpoint.empty()) {
+        backend->endpoint_url = params.endpoint;
+        console::log("\nConnecting to %s ... ", backend->endpoint_url.c_str());
+        console::spinner::start();
+        if (!backend->connect()) {
+            console::spinner::stop();
+            console::error("\nFailed to connect to server\n");
+            return 1;
+        }
         console::spinner::stop();
-        console::error("\nFailed to load the model\n");
-        return 1;
+        console::log("connected\n");
+    } else {
+        console::log("\nStarting local server... ");
+        console::spinner::start();
+        if (!backend->spawn_local_server(argc, argv)) {
+            console::spinner::stop();
+            console::error("\nFailed to start local server\n");
+            return 1;
+        }
+        console::spinner::stop();
+        console::log("started on %s\n", backend->endpoint_url.c_str());
     }
 
-    console::spinner::stop();
-    console::log("\n");
-
-    std::thread inference_thread([&ctx_cli]() {
-        ctx_cli.ctx_server.start_loop();
-    });
-
-    auto inf = ctx_cli.ctx_server.get_meta();
     std::string modalities = "text";
-    if (inf.has_inp_image) {
+    if (backend->has_vision()) {
         modalities += ", vision";
     }
-    if (inf.has_inp_audio) {
+    if (backend->has_audio()) {
         modalities += ", audio";
     }
 
     auto add_system_prompt = [&]() {
         if (!params.system_prompt.empty()) {
-            ctx_cli.messages.push_back({
+            messages.push_back({
                 {"role",    "system"},
                 {"content", params.system_prompt}
             });
@@ -422,8 +260,9 @@ int main(int argc, char ** argv) {
 
     console::log("\n");
     console::log("%s\n", LLAMA_ASCII_LOGO);
-    console::log("build      : %s\n", inf.build_info.c_str());
-    console::log("model      : %s\n", inf.model_name.c_str());
+    console::log("server     : %s\n", backend->endpoint_url.c_str());
+    console::log("build      : %s\n", backend->get_build_info().c_str());
+    console::log("model      : %s\n", backend->get_model_name().c_str());
     console::log("modalities : %s\n", modalities.c_str());
     if (!params.system_prompt.empty()) {
         console::log("using custom system prompt\n");
@@ -435,33 +274,43 @@ int main(int argc, char ** argv) {
     console::log("  /clear              clear the chat history\n");
     console::log("  /read <file>        add a text file\n");
     console::log("  /glob <pattern>     add text files using globbing pattern\n");
-    if (inf.has_inp_image) {
+    if (backend->has_vision()) {
         console::log("  /image <file>       add an image file\n");
     }
-    if (inf.has_inp_audio) {
+    if (backend->has_audio()) {
         console::log("  /audio <file>       add an audio file\n");
     }
     console::log("\n");
 
-    // interactive loop
     std::string cur_msg;
 
+    // helper: build a user message JSON with optional media parts
+    auto build_user_content = [&](const std::string & text, const std::vector<json> & media_parts) -> json {
+        if (media_parts.empty()) {
+            return json{{"type", "text"}, {"text", text}};
+        }
+        // OAI multipart content
+        json content = json::array();
+        // add media first, then text
+        for (const auto & part : media_parts) {
+            content.push_back(part);
+        }
+        if (!text.empty()) {
+            content.push_back(json{{"type", "text"}, {"text", text}});
+        }
+        return content;
+    };
+
     auto add_text_file = [&](const std::string & fname) -> bool {
-        std::string marker = ctx_cli.load_input_file(fname, false);
-        if (marker.empty()) {
+        std::string content = backend->load_text_file(fname);
+        if (content.empty()) {
             console::error("file does not exist or cannot be opened: '%s'\n", fname.c_str());
             return false;
         }
-        if (inf.fim_sep_token != LLAMA_TOKEN_NULL) {
-            cur_msg += common_token_to_piece(ctx_cli.ctx_server.get_llama_context(), inf.fim_sep_token, true);
-            cur_msg += fname;
-            cur_msg.push_back('\n');
-        } else {
-            cur_msg += "--- File: ";
-            cur_msg += fname;
-            cur_msg += " ---\n";
-        }
-        cur_msg += marker;
+        cur_msg += "--- File: ";
+        cur_msg += fname;
+        cur_msg += " ---\n";
+        cur_msg += content;
         console::log("Loaded text from '%s'\n", fname.c_str());
         return true;
     };
@@ -478,15 +327,15 @@ int main(int argc, char ** argv) {
                 buffer += line;
             } while (another_line);
         } else {
-            // process input prompt from args
+            // process input prompt from args — load any media files
             for (auto & fname : params.image) {
-                std::string marker = ctx_cli.load_input_file(fname, true);
-                if (marker.empty()) {
+                json media_part = backend->load_media_file(fname);
+                if (media_part.empty()) {
                     console::error("file does not exist or cannot be opened: '%s'\n", fname.c_str());
                     break;
                 }
+                pending_media_parts.push_back(media_part);
                 console::log("Loaded media from '%s'\n", fname.c_str());
-                cur_msg += marker;
             }
             buffer = params.prompt;
             if (buffer.size() > 500) {
@@ -499,13 +348,20 @@ int main(int argc, char ** argv) {
         console::set_display(DISPLAY_TYPE_RESET);
         console::log("\n");
 
+        // Check for interrupt
         if (should_stop()) {
             g_is_interrupted.store(false);
+            if (was_generating) {
+                // Interrupt during generation: cancel it, continue chatting
+                was_generating = false;
+                continue;
+            }
+            // Interrupt at prompt: exit
             break;
         }
 
         // remove trailing newline
-        if (!buffer.empty() &&buffer.back() == '\n') {
+        if (!buffer.empty() && buffer.back() == '\n') {
             buffer.pop_back();
         }
 
@@ -520,32 +376,30 @@ int main(int argc, char ** argv) {
         if (string_starts_with(buffer, "/exit")) {
             break;
         } else if (string_starts_with(buffer, "/regen")) {
-            if (ctx_cli.messages.size() >= 2) {
-                size_t last_idx = ctx_cli.messages.size() - 1;
-                ctx_cli.messages.erase(last_idx);
+            if (messages.size() >= 2) {
+                size_t last_idx = messages.size() - 1;
+                messages.erase(last_idx);
                 add_user_msg = false;
             } else {
                 console::error("No message to regenerate.\n");
                 continue;
             }
         } else if (string_starts_with(buffer, "/clear")) {
-            ctx_cli.messages.clear();
+            messages.clear();
             add_system_prompt();
-
-            ctx_cli.input_files.clear();
+            pending_media_parts.clear();
             console::log("Chat history cleared.\n");
             continue;
         } else if (
-                (string_starts_with(buffer, "/image ") && inf.has_inp_image) ||
-                (string_starts_with(buffer, "/audio ") && inf.has_inp_audio)) {
-            // just in case (bad copy-paste for example), we strip all trailing/leading spaces
+                (string_starts_with(buffer, "/image ") && backend->has_vision()) ||
+                (string_starts_with(buffer, "/audio ") && backend->has_audio())) {
             std::string fname = string_strip(buffer.substr(7));
-            std::string marker = ctx_cli.load_input_file(fname, true);
-            if (marker.empty()) {
+            json media_part = backend->load_media_file(fname);
+            if (media_part.empty()) {
                 console::error("file does not exist or cannot be opened: '%s'\n", fname.c_str());
                 continue;
             }
-            cur_msg += marker;
+            pending_media_parts.push_back(media_part);
             console::log("Loaded media from '%s'\n", fname.c_str());
             continue;
         } else if (string_starts_with(buffer, "/read ")) {
@@ -612,25 +466,44 @@ int main(int argc, char ** argv) {
 
         // generate response
         if (add_user_msg) {
-            ctx_cli.messages.push_back({
-                {"role",    "user"},
-                {"content", cur_msg}
-            });
+            // always use multipart content for consistency
+            json user_content = build_user_content(cur_msg, pending_media_parts);
+            if (pending_media_parts.empty()) {
+                // simple text message
+                messages.push_back({
+                    {"role",    "user"},
+                    {"content", cur_msg}
+                });
+            } else {
+                // multipart message
+                messages.push_back({
+                    {"role",    "user"},
+                    {"content", user_content}
+                });
+            }
+            pending_media_parts.clear();
             cur_msg.clear();
         }
         result_timings timings;
-        std::string assistant_content = ctx_cli.generate_completion(timings);
-        ctx_cli.messages.push_back({
-            {"role",    "assistant"},
-            {"content", assistant_content}
-        });
+        was_generating = true;
+        std::string assistant_content = backend->generate_completion(messages, params, params.verbose_prompt, timings);
+        was_generating = false;
+        // Only add assistant message if we got content (not interrupted/error)
+        if (!assistant_content.empty() || !g_is_interrupted.load()) {
+            messages.push_back({
+                {"role",    "assistant"},
+                {"content", assistant_content}
+            });
+        }
         console::log("\n");
 
         if (params.show_timings) {
-            console::set_display(DISPLAY_TYPE_INFO);
-            console::log("\n");
-            console::log("[ Prompt: %.1f t/s | Generation: %.1f t/s ]\n", timings.prompt_per_second, timings.predicted_per_second);
-            console::set_display(DISPLAY_TYPE_RESET);
+            if (timings.prompt_n >= 0 && timings.predicted_n >= 0) {
+                console::set_display(DISPLAY_TYPE_INFO);
+                console::log("\n");
+                console::log("[ Prompt: %.1f t/s | Generation: %.1f t/s ]\n", timings.prompt_per_second, timings.predicted_per_second);
+                console::set_display(DISPLAY_TYPE_RESET);
+            }
         }
 
         if (params.single_turn) {
@@ -641,12 +514,7 @@ int main(int argc, char ** argv) {
     console::set_display(DISPLAY_TYPE_RESET);
 
     console::log("\nExiting...\n");
-    ctx_cli.ctx_server.terminate();
-    inference_thread.join();
-
-    // bump the log level to display timings
-    common_log_set_verbosity_thold(LOG_LEVEL_INFO);
-    common_memory_breakdown_print(ctx_cli.ctx_server.get_llama_context());
+    backend->terminate();
 
     return 0;
 }

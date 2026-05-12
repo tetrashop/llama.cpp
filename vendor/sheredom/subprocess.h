@@ -89,7 +89,12 @@ enum subprocess_option_e {
   // Search for program names in the PATH variable. Always enabled on Windows.
   // Note: this will **not** search for paths in any provided custom environment
   // and instead uses the PATH of the spawning process.
-  subprocess_option_search_user_path = 0x10
+  subprocess_option_search_user_path = 0x10,
+
+  // Spawn the child in a new session/process group so that terminal signals
+  // (e.g. SIGINT from Ctrl+C) are not forwarded to the child process.
+  // On Unix this uses setsid(); on Windows it uses CREATE_NEW_PROCESS_GROUP.
+  subprocess_option_new_session = 0x20
 };
 
 #if defined(__cplusplus)
@@ -499,6 +504,7 @@ int subprocess_create_ex(const char *const commandLine[], int options,
   const unsigned long startFUseStdHandles = 0x00000100;
   const unsigned long handleFlagInherit = 0x00000001;
   const unsigned long createNoWindow = 0x08000000;
+  const unsigned long createNewProcessGroup = 0x00000200;
   struct subprocess_subprocess_information_s processInfo;
   struct subprocess_security_attributes_s saAttr = {sizeof(saAttr),
                                                     SUBPROCESS_NULL, 1};
@@ -527,6 +533,10 @@ int subprocess_create_ex(const char *const commandLine[], int options,
 
   if (subprocess_option_no_window == (options & subprocess_option_no_window)) {
     flags |= createNoWindow;
+  }
+
+  if (subprocess_option_new_session == (options & subprocess_option_new_session)) {
+    flags |= createNewProcessGroup;
   }
 
   if (subprocess_option_inherit_environment !=
@@ -873,22 +883,36 @@ int subprocess_create_ex(const char *const commandLine[], int options,
 #pragma clang diagnostic ignored "-Wcast-qual"
 #pragma clang diagnostic ignored "-Wold-style-cast"
 #endif
+  // Prepare spawn attributes if new session is requested
+  posix_spawnattr_t *attrp = SUBPROCESS_NULL;
+  posix_spawnattr_t attr;
+  if (subprocess_option_new_session == (options & subprocess_option_new_session)) {
+    posix_spawnattr_init(&attr);
+    short pflags = POSIX_SPAWN_SETSID;
+    posix_spawnattr_setflags(&attr, pflags);
+    attrp = &attr;
+  }
+
   if (subprocess_option_search_user_path ==
       (options & subprocess_option_search_user_path)) {
-    if (0 != posix_spawnp(&child, commandLine[0], &actions, SUBPROCESS_NULL,
+    if (0 != posix_spawnp(&child, commandLine[0], &actions, attrp,
                           SUBPROCESS_CONST_CAST(char *const *, commandLine),
                           used_environment)) {
+      if (attrp) posix_spawnattr_destroy(attrp);
       posix_spawn_file_actions_destroy(&actions);
       return -1;
     }
   } else {
-    if (0 != posix_spawn(&child, commandLine[0], &actions, SUBPROCESS_NULL,
+    if (0 != posix_spawn(&child, commandLine[0], &actions, attrp,
                          SUBPROCESS_CONST_CAST(char *const *, commandLine),
                          used_environment)) {
+      if (attrp) posix_spawnattr_destroy(attrp);
       posix_spawn_file_actions_destroy(&actions);
       return -1;
     }
   }
+
+  if (attrp) posix_spawnattr_destroy(attrp);
 #ifdef __clang__
 #pragma clang diagnostic pop
 #endif

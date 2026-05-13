@@ -5568,6 +5568,89 @@ class Qwen3_5MoeTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
 class MiniCPMV4_6TextModel(Qwen3_5TextModel):
     model_arch = gguf.MODEL_ARCH.QWEN35
 
+    # Lock the instruct-default chat_template into the GGUF.
+    #
+    # Both MiniCPM-V 4.6 (instruct) and MiniCPM-V 4.6-Thinking ship a
+    # chat_template.jinja whose only meaningful difference is a header guard:
+    #
+    #     {%- if enable_thinking is not defined -%}
+    #         {%- set enable_thinking = false -%}   # 4.6 instruct
+    #         {%- set enable_thinking = true  -%}   # 4.6-Thinking
+    #     {%- endif -%}
+    #
+    # The body then renders an empty `<think>\n\n</think>\n\n` block when
+    # `enable_thinking is false` and a leading `<think>\n` otherwise.
+    #
+    # llama.cpp's runtime currently injects `enable_thinking=true` into the
+    # jinja context unconditionally (common/chat.cpp), short-circuiting the
+    # `is not defined` guard. The two models are affected asymmetrically:
+    #
+    #   * 4.6-Thinking: the runtime injects true, the body renders
+    #     `<think>\n` -- thinking by default. Matches the author's intent;
+    #     callers can still flip to instruct via `--reasoning off`. No fix
+    #     needed; leave the template byte-identical to the HF repo.
+    #
+    #   * 4.6 (instruct): the runtime injects true, the body renders
+    #     `<think>\n` -- thinking by default. Wrong; the author's intent is
+    #     instruct. Patch the guard at convert time by stripping the
+    #     `if not defined` wrapper; the remaining unconditional
+    #     `set enable_thinking = false` runs at template top level and
+    #     overrides whatever value the runtime injected, locking the GGUF
+    #     to instruct. Side effect on this checkpoint only: callers can no
+    #     longer flip via `--reasoning on/off` or
+    #     `chat_template_kwargs.enable_thinking`. Acceptable because
+    #     4.6 and 4.6-Thinking are released as two separate GGUFs, one per
+    #     mode.
+    #
+    # If a future runtime detects an `is not defined` check and skips its
+    # auto-injection, both branches above will already do the right thing
+    # without further changes here.
+    _CHAT_TEMPLATE_GUARD_RE = re.compile(
+        r'\{%-?\s*if\s+enable_thinking\s+is\s+not\s+defined\s*-?%\}\s*'
+        r'\{%-?\s*set\s+enable_thinking\s*=\s*(true|false)\s*-?%\}\s*'
+        r'\{%-?\s*endif\s*-?%\}',
+        re.IGNORECASE,
+    )
+
+    def set_vocab(self):
+        super().set_vocab()
+
+        kv = self.gguf_writer.kv_data[0]
+        chat_template_field = kv.get(gguf.Keys.Tokenizer.CHAT_TEMPLATE)
+        if chat_template_field is None:
+            return
+
+        original_template = chat_template_field.value
+        if not isinstance(original_template, str):
+            return
+
+        match = self._CHAT_TEMPLATE_GUARD_RE.search(original_template)
+        if match is None:
+            return
+
+        author_default = match.group(1).lower()
+        if author_default != 'false':
+            # Thinking-default templates already produce the right output
+            # under the current runtime injection (see class docstring).
+            # Leaving the template untouched keeps the GGUF byte-identical
+            # to the HF repo and preserves caller-side `--reasoning off`.
+            return
+
+        patched = self._CHAT_TEMPLATE_GUARD_RE.sub(
+            '{%- set enable_thinking = false -%}',
+            original_template,
+            count=1,
+        )
+
+        if patched == original_template:
+            return
+
+        logger.info(
+            "MiniCPM-V 4.6: locking chat_template default enable_thinking=false "
+            "(removed `is not defined` guard so the runtime cannot override)."
+        )
+        self.gguf_writer.add_chat_template(patched)
+
     @classmethod
     def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
         name, gen = item
